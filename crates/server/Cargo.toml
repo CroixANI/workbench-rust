@@ -1,0 +1,9 @@
+[package]
+name = "workbench"
+description = "Workbench as a local web app: serves the UI on 127.0.0.1"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+workbench-core = { path = "../core" }
+serde_json.workspace = true

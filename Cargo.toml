@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+# Deliberately a single third-party dependency, so the list is easy to audit.
+[workspace.dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+strip = true
