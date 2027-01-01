@@ -28,18 +28,20 @@ use workbench_core::{Answer, Hub};
 
 type Reply = Result<Value, String>;
 
+/// Only answer to our own address and our own page: this blocks other
+/// websites (and DNS rebinding) from reaching the local server.
+fn is_ours(request: &http::Request, config: &Config) -> bool {
+    let host_ok = request.headers.get("host").is_some_and(|h| config.hosts.contains(h));
+    let origin_ok =
+        request.headers.get("origin").is_none_or(|o| config.hosts.iter().any(|h| *o == format!("http://{h}")));
+    host_ok && origin_ok
+}
+
 pub fn handle(hub: &Arc<Hub>, config: &Config, mut stream: TcpStream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let Some(request) = http::read_request(&stream)? else { return Ok(()) };
 
-    // Only answer to our own address and our own page: this blocks other
-    // websites (and DNS rebinding) from reaching the local server.
-    let host_ok = request.headers.get("host").is_some_and(|h| config.hosts.contains(h));
-    let origin_ok = request
-        .headers
-        .get("origin")
-        .is_none_or(|o| config.hosts.iter().any(|h| *o == format!("http://{h}")));
-    if !host_ok || !origin_ok {
+    if !is_ours(&request, config) {
         return send_json(&mut stream, 403, json!({ "error": "forbidden" }));
     }
 
@@ -83,9 +85,9 @@ fn route(hub: &Arc<Hub>, config: &Config, method: &str, segments: &[&str], body:
         }
         ("GET", ["tracker"]) => Ok(hub.tracker()),
         ("POST", ["tracker"]) => hub.set_tracker(body),
-        ("GET", ["tracker", "items"]) => hub
-            .tracker_items()
-            .map(|items| json!({ "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() })),
+        ("GET", ["tracker", "items"]) => {
+            hub.tracker_items().map(|items| json!({ "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() }))
+        }
         ("POST", ["tracker", "import"]) => {
             let folder = Some(text("folder").trim()).filter(|f| !f.is_empty()).unwrap_or(&config.default_cwd);
             match body["id"].as_u64() {

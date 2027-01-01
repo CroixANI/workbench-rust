@@ -182,61 +182,69 @@ impl Link {
             format!("Copilot CLI: {text}. If you are not signed in, run `copilot` in a terminal and use /login.")
         });
         match m["id"].as_u64().unwrap_or(0) {
-            ID_INITIALIZE => {
-                if let Some(e) = error {
-                    return self.fail(e);
-                }
-                let can_load = m["result"]["agentCapabilities"]["loadSession"] == true;
-                let request = match self.sink.resume_id() {
-                    Some(old) if can_load => {
-                        self.shared.lock().unwrap().replaying = true;
-                        json!({ "jsonrpc": "2.0", "id": ID_SESSION, "method": "session/load",
-                                "params": { "sessionId": old, "cwd": cwd, "mcpServers": [] } })
-                    }
-                    _ => json!({ "jsonrpc": "2.0", "id": ID_SESSION, "method": "session/new",
-                                 "params": { "cwd": cwd, "mcpServers": [] } }),
-                };
-                if let Err(e) = writer.write(&request) {
-                    self.fail(e);
-                }
+            ID_INITIALIZE => self.open_session(writer, cwd, m, error),
+            ID_SESSION => self.session_opened(writer, m, error),
+            _ => self.turn_ended(error),
+        }
+    }
+
+    /// After `initialize`: continue the earlier conversation if the CLI can load it, else start one.
+    fn open_session(&self, writer: &Writer, cwd: &str, m: &Value, error: Option<String>) {
+        if let Some(e) = error {
+            return self.fail(e);
+        }
+        let can_load = m["result"]["agentCapabilities"]["loadSession"] == true;
+        let request = match self.sink.resume_id() {
+            Some(old) if can_load => {
+                self.shared.lock().unwrap().replaying = true;
+                json!({ "jsonrpc": "2.0", "id": ID_SESSION, "method": "session/load",
+                        "params": { "sessionId": old, "cwd": cwd, "mcpServers": [] } })
             }
-            ID_SESSION => {
-                if let Some(e) = error {
-                    return self.fail(e);
-                }
-                let loaded = self.shared.lock().unwrap().replaying;
-                let acp_session = match m["result"]["sessionId"].as_str() {
-                    Some(id) => Some(id.to_string()),
-                    None if loaded => self.sink.resume_id(),
-                    None => None,
-                };
-                let Some(acp_session) = acp_session else {
-                    return self.fail("Copilot CLI did not return a session id".into());
-                };
-                self.sink.set_resume_id(&acp_session);
-                let prompts: Vec<Value> = {
-                    let mut shared = self.shared.lock().unwrap();
-                    shared.replaying = false;
-                    shared.text.clear();
-                    shared.acp_session = Some(acp_session);
-                    let queued = std::mem::take(&mut shared.queued);
-                    queued.iter().map(|text| prompt_message(&mut shared, text)).collect()
-                };
-                for prompt in prompts {
-                    if let Err(e) = writer.write(&prompt) {
-                        return self.fail(e);
-                    }
-                }
-            }
-            _ => {
-                // The answer to `session/prompt`: the turn is over.
-                self.flush_text();
-                if let Some(text) = error {
-                    self.sink.emit(Event::Error { text });
-                }
-                self.sink.emit(Event::Status { running: false });
+            _ => json!({ "jsonrpc": "2.0", "id": ID_SESSION, "method": "session/new",
+                         "params": { "cwd": cwd, "mcpServers": [] } }),
+        };
+        if let Err(e) = writer.write(&request) {
+            self.fail(e);
+        }
+    }
+
+    /// The session exists: remember its id and send the prompts that were waiting for it.
+    fn session_opened(&self, writer: &Writer, m: &Value, error: Option<String>) {
+        if let Some(e) = error {
+            return self.fail(e);
+        }
+        let loaded = self.shared.lock().unwrap().replaying;
+        let acp_session = match m["result"]["sessionId"].as_str() {
+            Some(id) => Some(id.to_string()),
+            None if loaded => self.sink.resume_id(),
+            None => None,
+        };
+        let Some(acp_session) = acp_session else {
+            return self.fail("Copilot CLI did not return a session id".into());
+        };
+        self.sink.set_resume_id(&acp_session);
+        let prompts: Vec<Value> = {
+            let mut shared = self.shared.lock().unwrap();
+            shared.replaying = false;
+            shared.text.clear();
+            shared.acp_session = Some(acp_session);
+            let queued = std::mem::take(&mut shared.queued);
+            queued.iter().map(|text| prompt_message(&mut shared, text)).collect()
+        };
+        for prompt in prompts {
+            if let Err(e) = writer.write(&prompt) {
+                return self.fail(e);
             }
         }
+    }
+
+    /// The answer to `session/prompt`: the turn is over.
+    fn turn_ended(&self, error: Option<String>) {
+        self.flush_text();
+        if let Some(text) = error {
+            self.sink.emit(Event::Error { text });
+        }
+        self.sink.emit(Event::Status { running: false });
     }
 
     fn on_notification(&self, m: &Value) {

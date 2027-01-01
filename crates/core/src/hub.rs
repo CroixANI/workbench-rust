@@ -109,20 +109,7 @@ impl Hub {
             }
             state.projects.insert(project.id.clone(), project);
         }
-        // Conversations from before tasks existed each become a task of their own.
-        for mut orphan in store.orphans() {
-            let (project, created) = state.project_for(&orphan.meta.cwd);
-            if created {
-                store.save_project(&project)?;
-            }
-            let title = if orphan.meta.title.is_empty() { "Untitled" } else { orphan.meta.title.as_str() };
-            let task = state.new_local_task(&project.id, title, "");
-            store.save_task(&task)?;
-            orphan.meta.project = project.id;
-            orphan.meta.task = task.id;
-            store.adopt(&orphan)?;
-            state.sessions.insert(orphan.meta.id.clone(), orphan.meta);
-        }
+        adopt_orphans(&store, &mut state)?;
         Ok(Arc::new(Hub {
             store,
             providers,
@@ -202,13 +189,15 @@ impl Hub {
     }
 
     /// Save the Azure DevOps connection (`{organization, project, query?}`) to `config.json`.
+    /// A query equal to the default is saved as empty, so it keeps following the default.
     pub fn set_tracker(&self, settings: &Value) -> Result<Value, String> {
         let mut azure = AzureConfig::from_json(settings);
         azure.validate()?;
         if azure.query == azure::default_query(&azure.project) {
-            azure.query.clear(); // keep following the default
+            azure.query.clear();
         }
-        config::set(self.store.root(), "azure", azure.to_json()).map_err(|e| format!("cannot save config.json: {e}"))?;
+        config::set(self.store.root(), "azure", azure.to_json())
+            .map_err(|e| format!("cannot save config.json: {e}"))?;
         *self.azure.lock().unwrap() = azure;
         Ok(self.tracker())
     }
@@ -240,7 +229,13 @@ impl Hub {
     }
 
     /// `tracked` is the tracker's own id and the task's source; without it the task is local.
-    fn add_task(&self, folder: &str, title: &str, description: &str, tracked: Option<(String, Value)>) -> Result<Task, String> {
+    fn add_task(
+        &self,
+        folder: &str,
+        title: &str,
+        description: &str,
+        tracked: Option<(String, Value)>,
+    ) -> Result<Task, String> {
         let title = title.trim();
         if title.is_empty() {
             return Err("a task needs a title".into());
@@ -292,11 +287,19 @@ impl Hub {
     }
 
     /// Start a discussion of a task with one assistant.
-    pub fn create(&self, provider: &str, project: &str, task: &str, stage: &str, settings: &Value) -> Result<SessionMeta, String> {
+    pub fn create(
+        &self,
+        provider: &str,
+        project: &str,
+        task: &str,
+        stage: &str,
+        settings: &Value,
+    ) -> Result<SessionMeta, String> {
         let spec = self.provider(provider)?;
         validate_settings(spec, settings)?;
         let task = self.task(project, task).ok_or("no such task")?;
-        let folder = self.state.lock().unwrap().projects.get(project).map(|p| p.path.clone()).ok_or("no such project")?;
+        let folder =
+            self.state.lock().unwrap().projects.get(project).map(|p| p.path.clone()).ok_or("no such project")?;
         let now = now_ms();
         let meta = SessionMeta {
             id: random_hex(1),
@@ -462,6 +465,24 @@ impl Hub {
     }
 }
 
+/// Conversations from before tasks existed each become a task of their own.
+fn adopt_orphans(store: &Store, state: &mut State) -> io::Result<()> {
+    for mut orphan in store.orphans() {
+        let (project, created) = state.project_for(&orphan.meta.cwd);
+        if created {
+            store.save_project(&project)?;
+        }
+        let title = if orphan.meta.title.is_empty() { "Untitled" } else { orphan.meta.title.as_str() };
+        let task = state.new_local_task(&project.id, title, "");
+        store.save_task(&task)?;
+        orphan.meta.project = project.id;
+        orphan.meta.task = task.id;
+        store.adopt(&orphan)?;
+        state.sessions.insert(orphan.meta.id.clone(), orphan.meta);
+    }
+    Ok(())
+}
+
 fn check_folder(folder: &str) -> Result<(), String> {
     let path = Path::new(folder);
     if !path.is_absolute() || !path.is_dir() {
@@ -473,7 +494,9 @@ fn check_folder(folder: &str) -> Result<(), String> {
 /// Was this task made from work item `id` of this Azure DevOps organization?
 fn from_item(task: &Task, azure: &AzureConfig, id: u64) -> bool {
     let source = &task.source;
-    source["kind"] == "azure" && source["id"].as_u64() == Some(id) && source["organization"] == azure.organization.as_str()
+    source["kind"] == "azure"
+        && source["id"].as_u64() == Some(id)
+        && source["organization"] == azure.organization.as_str()
 }
 
 /// Every key must be one of the provider's options and every value one of its choices.

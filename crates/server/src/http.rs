@@ -18,11 +18,7 @@ pub struct Request {
 
 impl Request {
     pub fn query_param(&self, name: &str) -> Option<&str> {
-        self.query
-            .split('&')
-            .filter_map(|kv| kv.split_once('='))
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v)
+        self.query.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v)
     }
 }
 
@@ -58,17 +54,22 @@ pub fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
     if len > MAX_BODY {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
-    // The header reader may already hold the start of the body in its buffer.
-    let mut body = head.buffer().to_vec();
+    let body = read_body(head.buffer(), stream, len)?;
+    Ok(Some(Request { method, path, query, headers, body }))
+}
+
+/// The header reader may already hold the start of the body in its buffer;
+/// the rest comes from the stream.
+fn read_body(buffered: &[u8], mut stream: &TcpStream, len: usize) -> io::Result<Vec<u8>> {
+    let mut body = buffered.to_vec();
     body.truncate(len);
     let missing = len - body.len();
     if missing > 0 {
         let mut rest = vec![0; missing];
-        let mut s = stream;
-        s.read_exact(&mut rest)?;
+        stream.read_exact(&mut rest)?;
         body.extend_from_slice(&rest);
     }
-    Ok(Some(Request { method, path, query, headers, body }))
+    Ok(body)
 }
 
 pub fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {

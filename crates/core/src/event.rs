@@ -36,11 +36,25 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     // Saved to the transcript.
-    User { text: String },
-    Assistant { text: String },
-    Tool { id: String, name: String, input: Value },
-    ToolResult { id: String, text: String, is_error: bool },
-    Error { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        text: String,
+        is_error: bool,
+    },
+    Error {
+        text: String,
+    },
     /// What one finished turn consumed. For subscription logins the cost is
     /// the list-price estimate the CLI reports, not money actually charged.
     Usage {
@@ -54,17 +68,32 @@ pub enum Event {
     },
     // Live only.
     /// A streamed piece of the assistant message being written.
-    Delta { text: String },
-    Info { model: String, auth: String },
-    Status { running: bool },
+    Delta {
+        text: String,
+    },
+    Info {
+        model: String,
+        auth: String,
+    },
+    Status {
+        running: bool,
+    },
     Request(Request),
-    RequestDone { request_id: String },
+    RequestDone {
+        request_id: String,
+    },
     /// A session was created or its metadata changed.
-    Session { meta: Value },
+    Session {
+        meta: Value,
+    },
     /// A project was created.
-    Project { project: Value },
+    Project {
+        project: Value,
+    },
     /// A task was created or changed.
-    Task { task: Value },
+    Task {
+        task: Value,
+    },
 }
 
 impl Event {
@@ -122,7 +151,15 @@ impl Event {
             Event::Session { meta } => json!({ "meta": meta }),
             Event::Project { project } => json!({ "project": project }),
             Event::Task { task } => json!({ "task": task }),
-            Event::Usage { cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, model } => json!({
+            Event::Usage {
+                cost_usd,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                duration_ms,
+                model,
+            } => json!({
                 "cost_usd": cost_usd, "input_tokens": input_tokens, "output_tokens": output_tokens,
                 "cache_read_tokens": cache_read_tokens, "cache_write_tokens": cache_write_tokens,
                 "duration_ms": duration_ms, "model": model,

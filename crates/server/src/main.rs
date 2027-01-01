@@ -47,9 +47,8 @@ fn main() {
     });
 
     let wanted = std::env::var("WORKBENCH_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-    let listener = TcpListener::bind(("127.0.0.1", wanted))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
-        .unwrap_or_else(|e| {
+    let listener =
+        TcpListener::bind(("127.0.0.1", wanted)).or_else(|_| TcpListener::bind(("127.0.0.1", 0))).unwrap_or_else(|e| {
             eprintln!("workbench: cannot listen on 127.0.0.1: {e}");
             std::process::exit(1);
         });

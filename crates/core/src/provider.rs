@@ -60,7 +60,8 @@ impl ProviderSpec {
             .options
             .iter()
             .map(|o| {
-                let choices: Vec<Value> = o.choices.iter().map(|c| json!({ "value": c.value, "label": c.label })).collect();
+                let choices: Vec<Value> =
+                    o.choices.iter().map(|c| json!({ "value": c.value, "label": c.label })).collect();
                 json!({ "id": o.id, "label": o.label, "choices": choices })
             })
             .collect();

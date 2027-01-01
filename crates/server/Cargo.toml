@@ -7,3 +7,6 @@ edition.workspace = true
 [dependencies]
 workbench-core = { path = "../core" }
 serde_json.workspace = true
+
+[lints]
+workspace = true
