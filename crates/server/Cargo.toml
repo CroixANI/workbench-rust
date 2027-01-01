@@ -8,5 +8,13 @@ edition.workspace = true
 workbench-core = { path = "../core" }
 serde_json.workspace = true
 
+# The program's own window. Only where the system brings a web view of its own:
+# WebView2 on Windows, WebKit on macOS. Elsewhere the interface opens in a browser.
+#   tao  makes the window and runs its event loop
+#   wry  puts the system web view into that window
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tao = "0.38"
+wry = "0.58"
+
 [lints]
 workspace = true
