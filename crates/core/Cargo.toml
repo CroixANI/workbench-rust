@@ -1,0 +1,8 @@
+[package]
+name = "workbench-core"
+description = "Sessions, transcripts and AI CLI providers; knows nothing about HTTP or UI"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json.workspace = true
