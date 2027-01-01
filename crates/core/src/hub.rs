@@ -3,6 +3,8 @@
 //!
 //! In code a discussion is a "session": one conversation with one assistant.
 
+use crate::azure::{self, AzureConfig, WorkItem};
+use crate::config;
 use crate::event::Event;
 use crate::project::{trim_path, Project};
 use crate::provider::{Answer, Provider, ProviderSpec, Sink};
@@ -47,13 +49,18 @@ impl State {
 
     fn new_local_task(&mut self, project: &str, title: &str, description: &str) -> Task {
         let taken = self.tasks.keys().filter(|(p, _)| p == project).map(|(_, id)| id.as_str());
+        let id = next_local_id(taken);
+        self.new_task(project, id, title, description, json!({ "kind": "local" }))
+    }
+
+    fn new_task(&mut self, project: &str, id: String, title: &str, description: &str, source: Value) -> Task {
         let now = now_ms();
         let task = Task {
-            id: next_local_id(taken),
+            id,
             project: project.to_string(),
             title: title.to_string(),
             description: description.to_string(),
-            source: json!({ "kind": "local" }),
+            source,
             created: now,
             updated: now,
         };
@@ -80,6 +87,8 @@ pub struct Hub {
     providers: Vec<ProviderSpec>,
     stages: Vec<Stage>,
     state: Mutex<State>,
+    /// The Azure DevOps connection from `config.json`.
+    azure: Mutex<AzureConfig>,
     /// Providers that have been started, by session id.
     live: Mutex<HashMap<String, Box<dyn Provider>>>,
 }
@@ -88,6 +97,7 @@ impl Hub {
     /// Open the data folder and load what is in it.
     pub fn open(root: PathBuf, providers: Vec<ProviderSpec>) -> io::Result<Arc<Hub>> {
         let stages = stages::load(&root)?;
+        let azure = AzureConfig::from_json(&config::read(&root)["azure"]);
         let store = Store::open(root)?;
         let mut state = State::default();
         for project in store.projects() {
@@ -113,7 +123,14 @@ impl Hub {
             store.adopt(&orphan)?;
             state.sessions.insert(orphan.meta.id.clone(), orphan.meta);
         }
-        Ok(Arc::new(Hub { store, providers, stages, state: Mutex::new(state), live: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(Hub {
+            store,
+            providers,
+            stages,
+            state: Mutex::new(state),
+            azure: Mutex::new(azure),
+            live: Mutex::new(HashMap::new()),
+        }))
     }
 
     pub fn providers(&self) -> &[ProviderSpec] {
@@ -172,18 +189,73 @@ impl Hub {
 
     /// Add a task typed in by hand. The folder becomes a project on first use.
     pub fn create_task(&self, folder: &str, title: &str, description: &str) -> Result<Task, String> {
+        self.add_task(folder, title, description, None)
+    }
+
+    /// The Azure DevOps connection, and the query that will be run.
+    pub fn tracker(&self) -> Value {
+        let azure = self.azure.lock().unwrap().clone();
+        let mut json = azure.to_json();
+        json["configured"] = json!(azure.is_set());
+        json["default_query"] = json!(azure::default_query(&azure.project));
+        json
+    }
+
+    /// Save the Azure DevOps connection (`{organization, project, query?}`) to `config.json`.
+    pub fn set_tracker(&self, settings: &Value) -> Result<Value, String> {
+        let mut azure = AzureConfig::from_json(settings);
+        azure.validate()?;
+        if azure.query == azure::default_query(&azure.project) {
+            azure.query.clear(); // keep following the default
+        }
+        config::set(self.store.root(), "azure", azure.to_json()).map_err(|e| format!("cannot save config.json: {e}"))?;
+        *self.azure.lock().unwrap() = azure;
+        Ok(self.tracker())
+    }
+
+    fn tracker_config(&self) -> Result<AzureConfig, String> {
+        let azure = self.azure.lock().unwrap().clone();
+        if !azure.is_set() {
+            return Err("Azure DevOps is not set up yet".into());
+        }
+        Ok(azure)
+    }
+
+    /// Work items from Azure DevOps. Runs `az`, so it takes a few seconds.
+    pub fn tracker_items(&self) -> Result<Vec<WorkItem>, String> {
+        azure::list(&self.tracker_config()?)
+    }
+
+    /// Make a task out of a work item, as the item is right now. Asking again
+    /// for an item that already is a task returns that task unchanged.
+    pub fn import_item(&self, folder: &str, id: u64) -> Result<Task, String> {
+        let azure = self.tracker_config()?;
+        let known = self.state.lock().unwrap().tasks.values().find(|t| from_item(t, &azure, id)).cloned();
+        if let Some(task) = known {
+            return Ok(task);
+        }
+        check_folder(folder)?;
+        let item = azure::show(&azure, id)?;
+        self.add_task(folder, &item.title, &item.description, Some((item.id.to_string(), item.source(&azure))))
+    }
+
+    /// `tracked` is the tracker's own id and the task's source; without it the task is local.
+    fn add_task(&self, folder: &str, title: &str, description: &str, tracked: Option<(String, Value)>) -> Result<Task, String> {
         let title = title.trim();
         if title.is_empty() {
             return Err("a task needs a title".into());
         }
-        let path = Path::new(folder);
-        if !path.is_absolute() || !path.is_dir() {
-            return Err(format!("`{folder}` is not an absolute path to an existing folder"));
-        }
+        check_folder(folder)?;
         let (project, created, task) = {
             let mut st = self.state.lock().unwrap();
             let (project, created) = st.project_for(folder);
-            let task = st.new_local_task(&project.id, title, description.trim());
+            let task = match tracked {
+                None => st.new_local_task(&project.id, title, description.trim()),
+                Some((id, _)) if st.tasks.contains_key(&(project.id.clone(), id.clone())) => {
+                    return Err(format!("this project already has a task {id}"));
+                }
+                Some((id, source)) => st.new_task(&project.id, id, title, description.trim(), source),
+            };
             (project, created, task)
         };
         if created {
@@ -388,6 +460,20 @@ impl Hub {
         }
         run(live.get_mut(id).unwrap().as_mut())
     }
+}
+
+fn check_folder(folder: &str) -> Result<(), String> {
+    let path = Path::new(folder);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!("`{folder}` is not an absolute path to an existing folder"));
+    }
+    Ok(())
+}
+
+/// Was this task made from work item `id` of this Azure DevOps organization?
+fn from_item(task: &Task, azure: &AzureConfig, id: u64) -> bool {
+    let source = &task.source;
+    source["kind"] == "azure" && source["id"].as_u64() == Some(id) && source["organization"] == azure.organization.as_str()
 }
 
 /// Every key must be one of the provider's options and every value one of its choices.

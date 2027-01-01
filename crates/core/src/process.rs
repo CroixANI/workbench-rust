@@ -90,6 +90,22 @@ impl JsonProcess {
     }
 }
 
+/// Run a CLI to the end and return what it printed. For tools that answer one
+/// question and exit (`az boards query ...`). On failure the error is the
+/// tool's own error output.
+pub fn run_once(env_key: &str, name: &str, args: &[String]) -> Result<String, String> {
+    let launch = Launch { env_key, name, args: args.to_vec(), cwd: "." };
+    let mut child = start(&launch).map_err(|e| e.to_string())?;
+    drop(child.stdin.take()); // nothing to type: a tool that asks a question fails instead of waiting
+    let output = child.wait_with_output().map_err(|e| format!("`{name}` stopped unexpectedly: {e}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let errors = errors.trim();
+    Err(if errors.is_empty() { format!("`{name}` failed ({})", output.status) } else { clip(errors, 2000) })
+}
+
 fn start(launch: &Launch) -> io::Result<Child> {
     let mut candidates = Vec::new();
     match std::env::var(launch.env_key) {

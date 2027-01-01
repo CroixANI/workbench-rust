@@ -10,6 +10,16 @@ export function el(tag, className, text) {
   return node;
 }
 
+/** A link that opens in a new tab. Only web addresses become links. */
+export function link(url, text) {
+  if (typeof url !== "string" || !url.startsWith("https://")) return null;
+  const node = el("a", "", text);
+  node.href = url;
+  node.target = "_blank";
+  node.rel = "noopener noreferrer";
+  return node;
+}
+
 /** The one place problems are shown to the user. Empty text clears it. */
 export function notice(text) {
   $("notice").textContent = text || "";

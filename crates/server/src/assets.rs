@@ -35,6 +35,7 @@ const ASSETS: &[Asset] = &[
     asset!("/ui/markdown.js", "markdown.js", JS),
     asset!("/ui/transcript.js", "transcript.js", JS),
     asset!("/ui/requests.js", "requests.js", JS),
+    asset!("/ui/tracker.js", "tracker.js", JS),
     asset!("/ui/i18n.js", "i18n.js", JS),
 ];
 
