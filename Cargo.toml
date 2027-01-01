@@ -6,7 +6,8 @@ members = ["crates/core", "crates/server"]
 version = "0.1.0"
 edition = "2021"
 
-# Deliberately a single third-party dependency, so the list is easy to audit.
+# Kept short on purpose, so the list is easy to audit. The window adds `tao`
+# and `wry` on Windows and macOS only (see crates/server/Cargo.toml).
 [workspace.dependencies]
 serde_json = "1"
 

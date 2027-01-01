@@ -119,8 +119,21 @@ fn command(bin: &str, launch: &Launch) -> Command {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    hide_console(&mut command);
     command
 }
+
+/// On Windows a console program started by a program without a console gets a
+/// console window of its own. Ours are spoken to through pipes, so none is wanted.
+#[cfg(windows)]
+pub fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub fn hide_console(_command: &mut Command) {}
 
 fn start(launch: &Launch) -> io::Result<Child> {
     let mut candidates = Vec::new();
