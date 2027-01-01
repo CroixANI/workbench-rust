@@ -28,6 +28,32 @@ type Pending = Arc<Mutex<HashMap<String, Value>>>;
 /// Option id -> the CLI flag that carries it.
 const FLAGS: [(&str, &str); 2] = [("model", "--model"), ("effort", "--effort")];
 
+/// Value and label. Aliases, so each always means the latest model of that family.
+const MODELS: &[(&str, &str)] =
+    &[("", "Default model"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+
+const EFFORTS: &[(&str, &str)] = &[
+    ("", "Default effort"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Max"),
+];
+
+/// The fixed part of the command line: streaming JSON both ways, approvals over stdio.
+const BASE_ARGS: [&str; 9] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+];
+
 pub fn spec() -> ProviderSpec {
     let choices = |values: &[(&'static str, &'static str)]| {
         values.iter().map(|&(value, label)| OptionChoice { value, label }).collect::<Vec<_>>()
@@ -35,24 +61,8 @@ pub fn spec() -> ProviderSpec {
     ProviderSpec {
         name: "claude",
         options: vec![
-            OptionSpec {
-                id: "model",
-                label: "Model",
-                // Aliases, so each always means the latest model of that family.
-                choices: choices(&[("", "Default model"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]),
-            },
-            OptionSpec {
-                id: "effort",
-                label: "Effort",
-                choices: choices(&[
-                    ("", "Default effort"),
-                    ("low", "Low"),
-                    ("medium", "Medium"),
-                    ("high", "High"),
-                    ("xhigh", "Extra high"),
-                    ("max", "Max"),
-                ]),
-            },
+            OptionSpec { id: "model", label: "Model", choices: choices(MODELS) },
+            OptionSpec { id: "effort", label: "Effort", choices: choices(EFFORTS) },
         ],
         build: Box::new(|sink| {
             Box::new(Claude {
@@ -87,22 +97,14 @@ impl Claude {
         Ok(self.process.as_ref().unwrap())
     }
 
-    fn spawn(&self) -> Result<JsonProcess, String> {
-        let mut args: Vec<String> = [
-            "-p",
-            "--input-format", "stream-json",
-            "--output-format", "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--permission-prompt-tool", "stdio",
-        ]
-        .map(String::from)
-        .to_vec();
+    /// The command line for this session. The task's notes live outside the
+    /// repository, so `--add-dir` makes them part of the workspace.
+    fn arguments(&self) -> Vec<String> {
+        let mut args: Vec<String> = BASE_ARGS.map(String::from).to_vec();
         if let Some(id) = self.sink.resume_id() {
             args.extend(["--resume".to_string(), id]);
         }
         if let Some(folder) = self.sink.task_folder() {
-            // The task's notes live outside the repository; make them part of the workspace.
             args.extend(["--add-dir".to_string(), folder]);
         }
         for (option, flag) in FLAGS {
@@ -110,8 +112,12 @@ impl Claude {
                 args.extend([flag.to_string(), value]);
             }
         }
+        args
+    }
+
+    fn spawn(&self) -> Result<JsonProcess, String> {
         let cwd = self.sink.cwd();
-        let launch = Launch { env_key: "WORKBENCH_CLAUDE_BIN", name: "claude", args, cwd: &cwd };
+        let launch = Launch { env_key: "WORKBENCH_CLAUDE_BIN", name: "claude", args: self.arguments(), cwd: &cwd };
 
         let (sink, pending, stopping) = (self.sink.clone(), self.pending.clone(), self.stopping.clone());
         let (exit_sink, exit_pending) = (self.sink.clone(), self.pending.clone());
@@ -133,19 +139,36 @@ impl Claude {
                 }
             },
             move |stderr| {
-                if generation.load(Ordering::SeqCst) != mine {
-                    return; // closed on purpose and already replaced
+                let closed_on_purpose_and_replaced = generation.load(Ordering::SeqCst) != mine;
+                if !closed_on_purpose_and_replaced {
+                    report_exit(&exit_sink, &exit_pending, stderr);
                 }
-                if let Some(text) = stderr {
-                    exit_sink.emit(Event::Error { text });
-                }
-                for (request_id, _) in exit_pending.lock().unwrap().drain() {
-                    exit_sink.emit(Event::RequestDone { request_id });
-                }
-                exit_sink.emit(Event::Status { running: false });
             },
         )
     }
+}
+
+/// The process ended by itself: show why, and close everything it left open.
+fn report_exit(sink: &Sink, pending: &Pending, stderr: Option<String>) {
+    if let Some(text) = stderr {
+        sink.emit(Event::Error { text });
+    }
+    for (request_id, _) in pending.lock().unwrap().drain() {
+        sink.emit(Event::RequestDone { request_id });
+    }
+    sink.emit(Event::Status { running: false });
+}
+
+/// The reply to a `can_use_tool` request. An allowed `AskUserQuestion` carries
+/// the answers back inside its input, as `{question text: chosen label}`.
+fn permission_reply(mut input: Value, answer: &Answer) -> Value {
+    if answer.choice != "allow" {
+        return json!({ "behavior": "deny", "message": answer.message.as_deref().unwrap_or("The user declined this.") });
+    }
+    if let Some(answers) = &answer.answers {
+        input["answers"] = answers.clone();
+    }
+    json!({ "behavior": "allow", "updatedInput": input })
 }
 
 impl Provider for Claude {
@@ -155,16 +178,7 @@ impl Provider for Claude {
 
     fn respond(&mut self, request_id: &str, answer: &Answer) -> Result<(), String> {
         let input = self.pending.lock().unwrap().remove(request_id).ok_or("this request is no longer waiting")?;
-        let response = if answer.choice == "allow" {
-            let mut input = input;
-            // AskUserQuestion takes the answers as {question text: chosen label}.
-            if let Some(answers) = &answer.answers {
-                input["answers"] = answers.clone();
-            }
-            json!({ "behavior": "allow", "updatedInput": input })
-        } else {
-            json!({ "behavior": "deny", "message": answer.message.as_deref().unwrap_or("The user declined this.") })
-        };
+        let response = permission_reply(input, answer);
         self.process()?.write(&json!({
             "type": "control_response",
             "response": { "subtype": "success", "request_id": request_id, "response": response },
@@ -184,9 +198,10 @@ impl Provider for Claude {
         }))
     }
 
+    /// Close the process so the next turn starts one with the new flags. The
+    /// generation moves on first: this exit is not the end of a turn.
     fn reconfigure(&mut self) {
         if let Some(process) = self.process.take() {
-            // Its exit must not be reported as the end of a turn.
             self.generation.fetch_add(1, Ordering::SeqCst);
             process.close();
         }
@@ -217,88 +232,105 @@ fn remember(sink: &Sink, pending: &Pending, m: &Value) {
 
 /// One line of Claude Code's stream -> the neutral events it stands for.
 /// Pure, so the whole protocol mapping is covered by the tests below.
+///
+/// Messages produced inside a sub-agent carry the id of the tool call that
+/// started it; only their tool activity is shown, not their prose.
 fn translate(m: &Value) -> Vec<Event> {
-    // Messages produced inside a sub-agent carry the id of the tool call that
-    // started it; only their tool activity is shown, not their prose.
     let from_subagent = !m["parent_tool_use_id"].is_null();
-    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let mut events = Vec::new();
     match m["type"].as_str().unwrap_or("") {
-        "system" if m["subtype"] == "init" => {
-            let auth = match m["apiKeySource"].as_str() {
-                Some("none") | None => "subscription login".to_string(),
-                Some(source) => format!("API key ({source})"),
-            };
-            events.push(Event::Info { model: text(&m["model"]), auth });
-        }
-        "stream_event" if !from_subagent => {
-            let delta = &m["event"]["delta"];
-            if m["event"]["type"] == "content_block_delta" && delta["type"] == "text_delta" {
-                events.push(Event::Delta { text: text(&delta["text"]) });
-            }
-        }
-        "assistant" => {
-            for block in m["message"]["content"].as_array().into_iter().flatten() {
-                match block["type"].as_str() {
-                    Some("text") if !from_subagent && !text(&block["text"]).trim().is_empty() => {
-                        events.push(Event::Assistant { text: text(&block["text"]) });
-                    }
-                    Some("tool_use") => events.push(Event::Tool {
-                        id: text(&block["id"]),
-                        name: text(&block["name"]),
-                        input: block["input"].clone(),
-                    }),
-                    _ => {}
-                }
-            }
-        }
-        "user" => {
-            for block in m["message"]["content"].as_array().into_iter().flatten() {
-                if block["type"] == "tool_result" {
-                    events.push(Event::ToolResult {
-                        id: text(&block["tool_use_id"]),
-                        text: clip(&content_text(&block["content"]), MAX_TOOL_TEXT),
-                        is_error: block["is_error"] == true,
-                    });
-                }
-            }
-        }
+        "system" if m["subtype"] == "init" => vec![session_info(m)],
+        "stream_event" if !from_subagent => text_delta(&m["event"]).into_iter().collect(),
+        "assistant" => blocks(m).filter_map(|block| assistant_block(block, from_subagent)).collect(),
+        "user" => blocks(m).filter_map(tool_result).collect(),
         "control_request" if m["request"]["subtype"] == "can_use_tool" && m["request_id"].is_string() => {
-            let tool = text(&m["request"]["tool_name"]);
-            let kind = if tool == "AskUserQuestion" { RequestKind::Questions } else { RequestKind::Permission };
-            let choice = |id: &str, name: &str, kind: &str| Choice { id: id.into(), name: name.into(), kind: kind.into() };
-            events.push(Event::Request(Request {
-                request_id: text(&m["request_id"]),
-                kind,
-                tool,
-                input: m["request"]["input"].clone(),
-                choices: vec![choice("allow", "Allow", "allow_once"), choice("deny", "Deny", "reject_once")],
-            }));
+            vec![approval_request(m)]
         }
         "control_cancel_request" if m["request_id"].is_string() => {
-            events.push(Event::RequestDone { request_id: text(&m["request_id"]) });
+            vec![Event::RequestDone { request_id: text(&m["request_id"]) }]
         }
-        "result" => {
-            if m["is_error"] == true {
-                let reason = m["result"].as_str().or(m["subtype"].as_str()).unwrap_or("the turn failed");
-                events.push(Event::Error { text: reason.to_string() });
-            }
-            let tokens = |key: &str| m["usage"][key].as_u64().unwrap_or(0);
-            let models: Vec<&str> = m["modelUsage"].as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
-            events.push(Event::Usage {
-                // Running total of this process; `Turn` turns it into this turn's share.
-                cost_usd: m["total_cost_usd"].as_f64().unwrap_or(0.0),
-                input_tokens: tokens("input_tokens"),
-                output_tokens: tokens("output_tokens"),
-                cache_read_tokens: tokens("cache_read_input_tokens"),
-                cache_write_tokens: tokens("cache_creation_input_tokens"),
-                duration_ms: m["duration_ms"].as_u64().unwrap_or(0),
-                model: models.join(", "),
-            });
-            events.push(Event::Status { running: false });
-        }
-        _ => {}
+        "result" => turn_result(m),
+        _ => Vec::new(),
     }
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+/// The content blocks of an `assistant` or `user` message.
+fn blocks(m: &Value) -> impl Iterator<Item = &Value> {
+    m["message"]["content"].as_array().into_iter().flatten()
+}
+
+fn session_info(m: &Value) -> Event {
+    let auth = match m["apiKeySource"].as_str() {
+        Some("none") | None => "subscription login".to_string(),
+        Some(source) => format!("API key ({source})"),
+    };
+    Event::Info { model: text(&m["model"]), auth }
+}
+
+fn text_delta(event: &Value) -> Option<Event> {
+    let delta = &event["delta"];
+    let is_text = event["type"] == "content_block_delta" && delta["type"] == "text_delta";
+    is_text.then(|| Event::Delta { text: text(&delta["text"]) })
+}
+
+fn assistant_block(block: &Value, from_subagent: bool) -> Option<Event> {
+    match block["type"].as_str() {
+        Some("text") if !from_subagent && !text(&block["text"]).trim().is_empty() => {
+            Some(Event::Assistant { text: text(&block["text"]) })
+        }
+        Some("tool_use") => {
+            Some(Event::Tool { id: text(&block["id"]), name: text(&block["name"]), input: block["input"].clone() })
+        }
+        _ => None,
+    }
+}
+
+fn tool_result(block: &Value) -> Option<Event> {
+    (block["type"] == "tool_result").then(|| Event::ToolResult {
+        id: text(&block["tool_use_id"]),
+        text: clip(&content_text(&block["content"]), MAX_TOOL_TEXT),
+        is_error: block["is_error"] == true,
+    })
+}
+
+/// A tool wants to run, or `AskUserQuestion` wants answers: both wait for the user.
+fn approval_request(m: &Value) -> Event {
+    let tool = text(&m["request"]["tool_name"]);
+    let kind = if tool == "AskUserQuestion" { RequestKind::Questions } else { RequestKind::Permission };
+    let choice = |id: &str, name: &str, kind: &str| Choice { id: id.into(), name: name.into(), kind: kind.into() };
+    Event::Request(Request {
+        request_id: text(&m["request_id"]),
+        kind,
+        tool,
+        input: m["request"]["input"].clone(),
+        choices: vec![choice("allow", "Allow", "allow_once"), choice("deny", "Deny", "reject_once")],
+    })
+}
+
+/// The end of a turn: its error if it failed, what it used, and "not running".
+/// `cost_usd` is the running total of this process; `Turn` turns it into this turn's share.
+fn turn_result(m: &Value) -> Vec<Event> {
+    let mut events = Vec::new();
+    if m["is_error"] == true {
+        let reason = m["result"].as_str().or(m["subtype"].as_str()).unwrap_or("the turn failed");
+        events.push(Event::Error { text: reason.to_string() });
+    }
+    let tokens = |key: &str| m["usage"][key].as_u64().unwrap_or(0);
+    let models: Vec<&str> =
+        m["modelUsage"].as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    events.push(Event::Usage {
+        cost_usd: m["total_cost_usd"].as_f64().unwrap_or(0.0),
+        input_tokens: tokens("input_tokens"),
+        output_tokens: tokens("output_tokens"),
+        cache_read_tokens: tokens("cache_read_input_tokens"),
+        cache_write_tokens: tokens("cache_creation_input_tokens"),
+        duration_ms: m["duration_ms"].as_u64().unwrap_or(0),
+        model: models.join(", "),
+    });
+    events.push(Event::Status { running: false });
     events
 }
 
@@ -327,13 +359,17 @@ impl Turn {
             Event::Status { running: false } => self.draft.clear(),
             _ => {}
         }
-        // The CLI reports a running cost total; a turn's cost is the increase.
-        if let Event::Usage { cost_usd, .. } = &mut event {
+        self.bill(&mut event);
+        vec![event]
+    }
+
+    /// The CLI reports a running cost total; a turn's cost is the increase.
+    fn bill(&mut self, event: &mut Event) {
+        if let Event::Usage { cost_usd, .. } = event {
             let total = *cost_usd;
             *cost_usd = (total - self.billed).max(0.0);
             self.billed = total;
         }
-        vec![event]
     }
 }
 
@@ -363,7 +399,10 @@ mod tests {
     #[test]
     fn init_reports_subscription_login() {
         let m = json!({ "type": "system", "subtype": "init", "session_id": "abc", "model": "claude-opus-5-6", "apiKeySource": "none" });
-        assert_eq!(translate(&m), vec![Event::Info { model: "claude-opus-5-6".into(), auth: "subscription login".into() }]);
+        assert_eq!(
+            translate(&m),
+            vec![Event::Info { model: "claude-opus-5-6".into(), auth: "subscription login".into() }]
+        );
     }
 
     #[test]
@@ -441,8 +480,7 @@ mod tests {
         assert_eq!(draft.settle(delta("flow"), true), vec![delta("flow")]);
         let stopped = Event::Error { text: "error_during_execution".into() };
         assert_eq!(draft.settle(stopped.clone(), true), vec![Event::Assistant { text: "Rivers flow".into() }]);
-        // Without Stop, the same error is a real one and is shown.
-        assert_eq!(draft.settle(stopped.clone(), false), vec![stopped]);
+        assert_eq!(draft.settle(stopped.clone(), false), vec![stopped], "without Stop the same error is shown");
     }
 
     fn usage(cost_usd: f64) -> Event {

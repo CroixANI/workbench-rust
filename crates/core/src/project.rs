@@ -40,7 +40,11 @@ impl Project {
 /// The same folder written with or without a trailing separator is one project.
 pub fn trim_path(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() { path } else { trimmed }
+    if trimmed.is_empty() {
+        path
+    } else {
+        trimmed
+    }
 }
 
 fn slug(name: &str) -> String {
@@ -53,7 +57,11 @@ fn slug(name: &str) -> String {
         }
     }
     let out = out.trim_end_matches('-').to_string();
-    if out.is_empty() { "project".to_string() } else { out }
+    if out.is_empty() {
+        "project".to_string()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -63,7 +71,10 @@ mod tests {
     #[test]
     fn ids_are_readable_and_unique() {
         let first = Project::for_folder("/work/My Repo.Web/", |_| false);
-        assert_eq!((first.id.as_str(), first.name.as_str(), first.path.as_str()), ("my-repo-web", "My Repo.Web", "/work/My Repo.Web"));
+        assert_eq!(
+            (first.id.as_str(), first.name.as_str(), first.path.as_str()),
+            ("my-repo-web", "My Repo.Web", "/work/My Repo.Web")
+        );
         let second = Project::for_folder(r"C:\src\my-repo-web", |id| id == "my-repo-web");
         assert_eq!(second.id, "my-repo-web-2");
         assert_eq!(Project::for_folder("/тест", |_| false).id, "project");

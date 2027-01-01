@@ -127,15 +127,22 @@ impl Store {
         let mut found = Vec::new();
         let flat = self.root.join("sessions");
         for path in fs::read_dir(&flat).into_iter().flatten().flatten().map(|e| e.path()) {
-            let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".meta.json")) else { continue };
+            let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".meta.json")) else {
+                continue;
+            };
             if let Some(meta) = read_json(&path).and_then(|json| SessionMeta::from_json(&json)) {
                 found.push(Orphan { meta, transcript_file: flat.join(format!("{id}.jsonl")), meta_file: path });
             }
         }
         for project in subfolders(&self.root.join("projects")) {
             for dir in subfolders(&project.join("sessions")) {
-                if let Some(meta) = read_json(&dir.join("session.json")).and_then(|json| SessionMeta::from_json(&json)) {
-                    found.push(Orphan { meta, meta_file: dir.join("session.json"), transcript_file: dir.join("transcript.jsonl") });
+                if let Some(meta) = read_json(&dir.join("session.json")).and_then(|json| SessionMeta::from_json(&json))
+                {
+                    found.push(Orphan {
+                        meta,
+                        meta_file: dir.join("session.json"),
+                        transcript_file: dir.join("transcript.jsonl"),
+                    });
                 }
             }
         }
@@ -143,13 +150,13 @@ impl Store {
     }
 
     /// Move an orphan under its task. `orphan.meta` must name a project and a task.
+    /// The old folders are tidied up too, which only succeeds once they are empty.
     pub fn adopt(&self, orphan: &Orphan) -> io::Result<()> {
         self.save_session(&orphan.meta)?;
         if orphan.transcript_file.exists() {
             fs::rename(&orphan.transcript_file, self.session_dir(&orphan.meta).join("transcript.jsonl"))?;
         }
         fs::remove_file(&orphan.meta_file)?;
-        // Tidy up the old folders; these only succeed once they are empty.
         for dir in orphan.meta_file.ancestors().skip(1).take(2) {
             let _ = fs::remove_dir(dir);
         }

@@ -84,9 +84,9 @@ pub fn render(stage: &Stage, task: &Task, task_folder: &Path) -> Result<String, 
     Ok(fill(&template, task, task_folder))
 }
 
+/// The description goes in last, so placeholders inside it stay as typed.
 fn fill(template: &str, task: &Task, task_folder: &Path) -> String {
     let description = if task.description.trim().is_empty() { "(no description yet)" } else { task.description.trim() };
-    // The description goes in last, so placeholders inside it stay as typed.
     template
         .replace("{{task.id}}", &task.id)
         .replace("{{task.title}}", &task.title)
@@ -109,7 +109,11 @@ mod tests {
             created: 0,
             updated: 0,
         };
-        let text = fill("# {{task.id}} {{task.title}}\n{{task.description}}\nFiles: {{task.folder}}", &task, Path::new("/data/t"));
+        let text = fill(
+            "# {{task.id}} {{task.title}}\n{{task.description}}\nFiles: {{task.folder}}",
+            &task,
+            Path::new("/data/t"),
+        );
         assert_eq!(text, "# local-1 Retry on timeout\nMentions {{task.id}} literally\nFiles: /data/t");
     }
 

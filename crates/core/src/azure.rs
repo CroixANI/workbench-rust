@@ -109,22 +109,25 @@ impl WorkItem {
     }
 }
 
-/// The work items the configured query returns.
+/// The work items the configured query returns. `az` prints an empty result as
+/// nothing at all, not as `[]`.
 pub fn list(config: &AzureConfig) -> Result<Vec<WorkItem>, String> {
     let wiql = config.effective_query();
     let out = az(&["boards", "query", "--org", &config.organization, "--wiql", &wiql])?;
-    // An empty result is printed as nothing at all.
-    if out.trim().is_empty() {
+    let printed_nothing = out.trim().is_empty();
+    if printed_nothing {
         return Ok(Vec::new());
     }
-    let parsed: Value = serde_json::from_str(&out).map_err(|e| format!("az printed something that is not JSON: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(&out).map_err(|e| format!("az printed something that is not JSON: {e}"))?;
     Ok(parse_list(&parsed, config))
 }
 
 /// One work item with all its fields, as it is right now.
 pub fn show(config: &AzureConfig, id: u64) -> Result<WorkItem, String> {
     let out = az(&["boards", "work-item", "show", "--org", &config.organization, "--id", &id.to_string()])?;
-    let parsed: Value = serde_json::from_str(&out).map_err(|e| format!("az printed something that is not JSON: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(&out).map_err(|e| format!("az printed something that is not JSON: {e}"))?;
     parse_item(&parsed, config).ok_or_else(|| format!("work item {id} came back without an id"))
 }
 
@@ -138,15 +141,20 @@ pub fn parse_list(v: &Value, config: &AzureConfig) -> Vec<WorkItem> {
     v.as_array().into_iter().flatten().filter_map(|item| parse_item(item, config)).collect()
 }
 
+/// One work item from the CLI's JSON. Long fields are HTML, except in newer
+/// organizations that keep them as Markdown, which is taken as it is.
 pub fn parse_item(v: &Value, config: &AzureConfig) -> Option<WorkItem> {
     let fields = &v["fields"];
     let id = v["id"].as_u64().or_else(|| fields["System.Id"].as_u64())?;
     let text = |key: &str| fields[key].as_str().unwrap_or("").trim().to_string();
-    // Newer organizations may keep long fields as Markdown instead of HTML.
     let long = |key: &str| {
         let raw = fields[key].as_str().unwrap_or("");
         let markdown = v["multilineFieldsFormat"][key].as_str().is_some_and(|f| f.eq_ignore_ascii_case("markdown"));
-        if markdown { raw.trim().to_string() } else { html_to_text(raw) }
+        if markdown {
+            raw.trim().to_string()
+        } else {
+            html_to_text(raw)
+        }
     };
     let mut description = long("System.Description");
     for (key, heading) in [
@@ -188,78 +196,124 @@ fn encode_path(segment: &str) -> String {
 /// lists, paragraphs and links survive as Markdown-like text, everything else
 /// (styles, scripts, attributes) is dropped. The result is only ever shown as text.
 pub fn html_to_text(html: &str) -> String {
-    let mut out = String::new();
-    // One entry per open list: `Some(n)` is the next number of an ordered list.
-    let mut lists: Vec<Option<u32>> = Vec::new();
-    let mut links: Vec<String> = Vec::new();
+    let mut page = Page::default();
     let mut rest = html;
     while let Some(start) = rest.find('<') {
-        push_text(&mut out, &rest[..start]);
-        // `2 < 3` is text, not the start of a tag.
-        if !rest[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
-            out.push('<');
-            rest = &rest[start + 1..];
-            continue;
-        }
-        let Some(len) = rest[start..].find('>') else {
-            rest = &rest[start..];
-            break;
+        page.text(&rest[..start]);
+        rest = &rest[start + 1..];
+        rest = match tag_length(rest) {
+            Some(length) => page.tag(&rest[..length], &rest[length + 1..]),
+            None => {
+                page.out.push('<');
+                rest
+            }
         };
-        let tag = &rest[start + 1..start + len];
-        rest = &rest[start + len + 1..];
+    }
+    page.text(rest);
+    tidy(&page.out)
+}
+
+/// How long the tag is that starts here, without its `>`. `None` when this is
+/// not a tag at all: in `2 < 3` the `<` is text.
+fn tag_length(after_bracket: &str) -> Option<usize> {
+    let starts_a_tag = after_bracket.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
+    after_bracket.find('>').filter(|_| starts_a_tag)
+}
+
+/// The text being built, and what is open at this point of the HTML.
+#[derive(Default)]
+struct Page {
+    out: String,
+    /// One entry per open list: `Some(n)` is the next number of an ordered list.
+    lists: Vec<Option<u32>>,
+    /// Addresses of the links that are open.
+    links: Vec<String>,
+}
+
+impl Page {
+    /// Add text. Line breaks in HTML source are just spaces, and spaces do not repeat.
+    fn text(&mut self, raw: &str) {
+        let mut last_space = self.out.is_empty() || self.out.ends_with([' ', '\n']);
+        for c in decode_entities(raw).chars() {
+            let c = if c.is_whitespace() { ' ' } else { c };
+            if c == ' ' && last_space {
+                continue;
+            }
+            last_space = c == ' ';
+            self.out.push(c);
+        }
+    }
+
+    /// Act on one tag (given without its brackets) and return the input that is
+    /// left to read: all of `after`, except that the content of a script or a
+    /// style is skipped, because it is never text.
+    fn tag<'a>(&mut self, tag: &str, after: &'a str) -> &'a str {
         let closing = tag.starts_with('/');
         let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
         let name = name.to_ascii_lowercase();
         match (name.as_str(), closing) {
-            ("script" | "style", false) => {
-                // Skip to the matching end tag: its content is never text.
-                let end = format!("</{name}");
-                let lower = rest.to_ascii_lowercase();
-                rest = match lower.find(&end) {
-                    Some(at) => rest[at..].split_once('>').map(|(_, after)| after).unwrap_or(""),
-                    None => "",
-                };
-            }
-            ("br", _) => out.push('\n'),
-            ("p" | "div" | "tr" | "table" | "blockquote" | "pre", _) => block(&mut out, 1),
-            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", false) => {
-                block(&mut out, 2);
-                out.push_str("## ");
-            }
-            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => block(&mut out, 2),
-            ("ol" | "ul", false) => {
-                if lists.is_empty() {
-                    block(&mut out, 2);
-                }
-                lists.push((name == "ol").then_some(1));
-            }
-            ("ol" | "ul", true) => {
-                lists.pop();
-                block(&mut out, if lists.is_empty() { 2 } else { 1 });
-            }
-            ("li", false) => {
-                block(&mut out, 1);
-                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
-                match lists.last_mut() {
-                    Some(Some(n)) => {
-                        out.push_str(&format!("{n}. "));
-                        *n += 1;
-                    }
-                    _ => out.push_str("- "),
-                }
-            }
-            ("td" | "th", true) => out.push('\t'),
-            ("a", false) => links.push(attribute(tag, "href").unwrap_or_default()),
-            ("a", true) => {
-                if let Some(href) = links.pop().filter(|h| h.starts_with("http") && !out.ends_with(h.as_str())) {
-                    out.push_str(&format!(" ({href})"));
-                }
-            }
+            ("script" | "style", false) => return after_element(after, &name),
+            ("br", _) => self.out.push('\n'),
+            ("p" | "div" | "tr" | "table" | "blockquote" | "pre", _) => block(&mut self.out, 1),
+            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", _) => self.heading(closing),
+            ("ol" | "ul", false) => self.list_start(name == "ol"),
+            ("ol" | "ul", true) => self.list_end(),
+            ("li", false) => self.list_item(),
+            ("td" | "th", true) => self.out.push('\t'),
+            ("a", false) => self.links.push(attribute(tag, "href").unwrap_or_default()),
+            ("a", true) => self.link_end(),
             _ => {}
         }
+        after
     }
-    push_text(&mut out, rest);
-    tidy(&out)
+
+    fn heading(&mut self, closing: bool) {
+        block(&mut self.out, 2);
+        if !closing {
+            self.out.push_str("## ");
+        }
+    }
+
+    fn list_start(&mut self, ordered: bool) {
+        if self.lists.is_empty() {
+            block(&mut self.out, 2);
+        }
+        self.lists.push(ordered.then_some(1));
+    }
+
+    fn list_end(&mut self) {
+        self.lists.pop();
+        block(&mut self.out, if self.lists.is_empty() { 2 } else { 1 });
+    }
+
+    fn list_item(&mut self) {
+        block(&mut self.out, 1);
+        self.out.push_str(&"  ".repeat(self.lists.len().saturating_sub(1)));
+        match self.lists.last_mut() {
+            Some(Some(number)) => {
+                self.out.push_str(&format!("{number}. "));
+                *number += 1;
+            }
+            _ => self.out.push_str("- "),
+        }
+    }
+
+    /// A link keeps its address after its text, unless the text already is the address.
+    fn link_end(&mut self) {
+        let address = self.links.pop().filter(|href| href.starts_with("http") && !self.out.ends_with(href.as_str()));
+        if let Some(address) = address {
+            self.out.push_str(&format!(" ({address})"));
+        }
+    }
+}
+
+/// The input after the end tag of the element `name` that has just been opened.
+fn after_element<'a>(input: &'a str, name: &str) -> &'a str {
+    let end_tag = format!("</{name}");
+    match input.to_ascii_lowercase().find(&end_tag) {
+        Some(at) => input[at..].split_once('>').map(|(_, after)| after).unwrap_or(""),
+        None => "",
+    }
 }
 
 /// Make sure the text ends with `newlines` line breaks (nothing at the very start).
@@ -271,20 +325,6 @@ fn block(out: &mut String, newlines: usize) {
     }
     let have = out.chars().rev().take_while(|c| *c == '\n').count();
     out.push_str(&"\n".repeat(newlines.saturating_sub(have)));
-}
-
-fn push_text(out: &mut String, raw: &str) {
-    let text = decode_entities(raw);
-    // Line breaks in HTML source are just spaces.
-    let mut last_space = out.is_empty() || out.ends_with([' ', '\n']);
-    for c in text.chars() {
-        let c = if c.is_whitespace() { ' ' } else { c };
-        if c == ' ' && last_space {
-            continue;
-        }
-        last_space = c == ' ';
-        out.push(c);
-    }
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
@@ -397,8 +437,11 @@ mod tests {
              3. Check that migration works by applying it"
         );
         assert_eq!(first.url, "https://dev.azure.com/example/Scheduling%20Assistant/_workitems/edit/53");
-        // Unassigned, no description.
-        assert_eq!((items[1].assigned.as_str(), items[1].description.as_str()), ("", ""));
+        let unassigned_without_description = &items[1];
+        assert_eq!(
+            (unassigned_without_description.assigned.as_str(), unassigned_without_description.description.as_str()),
+            ("", "")
+        );
     }
 
     #[test]
@@ -421,21 +464,30 @@ mod tests {
         )
         .unwrap();
         let parsed = parse_item(&item, &config()).unwrap();
-        assert_eq!(parsed.description, "# Goal\n\n<b>kept as typed</b>\n\n## Acceptance criteria\n\n- CSV\n- UTF-8 & BOM");
+        assert_eq!(
+            parsed.description,
+            "# Goal\n\n<b>kept as typed</b>\n\n## Acceptance criteria\n\n- CSV\n- UTF-8 & BOM"
+        );
     }
 
+    /// The editor's usual output: styled headings, empty blocks, lists.
     #[test]
     fn html_from_the_editor_reads_as_text() {
-        // The editor's usual output: styled headings, empty blocks, lists.
         let html = r#"<h2 style="box-sizing:border-box;font-weight:600;">Users</h2><div style="box-sizing:border-box;"><span>User fields</span><br></div><div style="box-sizing:border-box;"></div><div style="box-sizing:border-box;"><ol style="box-sizing:border-box;padding-left:40px;"><li style="box-sizing:border-box;">First Name</li><li style="box-sizing:border-box;">Mobile Phone (for contacts)</li></ol><h3 style="box-sizing:border-box;font-weight:600;">Available Pages</h3></div>"#;
-        assert_eq!(html_to_text(html), "## Users\n\nUser fields\n\n1. First Name\n2. Mobile Phone (for contacts)\n\n## Available Pages");
+        assert_eq!(
+            html_to_text(html),
+            "## Users\n\nUser fields\n\n1. First Name\n2. Mobile Phone (for contacts)\n\n## Available Pages"
+        );
     }
 
     #[test]
     fn links_keep_their_address_and_scripts_are_dropped() {
         let html = "<p>See <a href=\"https://dev.azure.com/x/_wiki/1?a=1&amp;b=2\">the wiki</a>.</p>\
                     <script>alert('x')</script><style>p{color:red}</style><p>Done&nbsp;&#8212; &lt;ok&gt; &unknown;</p>";
-        assert_eq!(html_to_text(html), "See the wiki (https://dev.azure.com/x/_wiki/1?a=1&b=2).\nDone — <ok> &unknown;");
+        assert_eq!(
+            html_to_text(html),
+            "See the wiki (https://dev.azure.com/x/_wiki/1?a=1&b=2).\nDone — <ok> &unknown;"
+        );
     }
 
     #[test]
@@ -455,7 +507,8 @@ mod tests {
 
     #[test]
     fn settings_are_trimmed_and_checked() {
-        let parsed = AzureConfig::from_json(&json!({ "organization": " https://dev.azure.com/example/ ", "project": " P " }));
+        let parsed =
+            AzureConfig::from_json(&json!({ "organization": " https://dev.azure.com/example/ ", "project": " P " }));
         assert_eq!((parsed.organization.as_str(), parsed.project.as_str()), ("https://dev.azure.com/example", "P"));
         assert!(parsed.validate().is_ok() && parsed.is_set());
         assert!(AzureConfig::from_json(&json!({ "organization": "example", "project": "P" })).validate().is_err());

@@ -13,3 +13,9 @@ serde_json = "1"
 [profile.release]
 opt-level = 2
 strip = true
+
+# Checked by `cargo clippy`; CI turns every warning into a failure.
+# The limits themselves (function length) are in clippy.toml.
+[workspace.lints.clippy]
+too_many_lines = "warn"
+cognitive_complexity = "warn"
