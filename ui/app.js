@@ -2,12 +2,15 @@
 // and routing of live events. Rendering of a conversation lives in transcript.js.
 //
 // The screen has three columns: tasks | the selected task | one discussion.
+// The first two can instead show Azure DevOps work items (tracker.js), where
+// "Start" turns a work item into a task.
 // A discussion is either an existing session or a draft: a stage prompt waiting
 // in the composer for the user to review before anything is sent.
 
 import { api, hasToken, subscribe } from "./api.js";
-import { $, el, notice } from "./dom.js";
+import { $, el, link, notice } from "./dom.js";
 import { lang, languages, localize, pick, setLang, t } from "./i18n.js";
+import * as tracker from "./tracker.js";
 import * as transcript from "./transcript.js";
 
 const state = {
@@ -17,6 +20,7 @@ const state = {
   providers: {}, // name -> {name, options: [{id, label, choices}]}
   stages: [], // {id, title: {en, ru}}
   defaultFolder: "",
+  view: localStorage.getItem("workbench.view") === "tracker" ? "tracker" : "tasks", // what the first two columns show
   task: null, // {project, id} of the selected task
   current: null, // id of the open discussion
   draft: null, // {stage, provider, settings} of a discussion not started yet
@@ -44,6 +48,10 @@ function statusDot(sessions) {
 /* ---------- column 1: tasks, grouped by project ---------- */
 
 function renderTasks() {
+  $("tab-tasks").setAttribute("aria-current", state.view === "tasks");
+  $("tab-tracker").setAttribute("aria-current", state.view === "tracker");
+  $("new-task").hidden = state.view === "tracker";
+  if (state.view === "tracker") return $("tasks").replaceChildren(...tracker.list());
   const nodes = [];
   const order = [...new Set(state.tasks.map((task) => task.project))];
   for (const id of order) {
@@ -120,6 +128,7 @@ function taskForm(task) {
 
 function renderTaskPanel() {
   const panel = $("task");
+  if (state.view === "tracker") return panel.replaceChildren(...tracker.panel());
   const task = selectedTask();
   if (state.form) {
     panel.replaceChildren(taskForm(state.form === "edit" ? task : null));
@@ -138,7 +147,10 @@ function renderTaskPanel() {
     renderTaskPanel();
   };
   const project = state.projects.find((p) => p.id === task.project);
-  head.append(el("small", "", `${task.id} · ${project?.name ?? task.project}`), edit);
+  const origin = el("small", "", `${task.id} · ${project?.name ?? task.project}`);
+  const source = task.source?.kind === "azure" && link(task.source.url, "Azure DevOps");
+  if (source) origin.append(" · ", source);
+  head.append(origin, edit);
 
   const stages = el("div", "stages");
   for (const stage of state.stages) {
@@ -238,7 +250,8 @@ function renderChat() {
 
 function renderAll() {
   renderTasks();
-  if (!state.form) renderTaskPanel();
+  // Forms are not redrawn under the user's hands; the tracker redraws its own panel.
+  if (!state.form && state.view !== "tracker") renderTaskPanel();
   renderChat();
 }
 
@@ -254,8 +267,18 @@ function setInput(text) {
   fitInput();
 }
 
+function setView(view) {
+  state.view = view;
+  state.form = null;
+  localStorage.setItem("workbench.view", view);
+  renderTasks();
+  renderTaskPanel();
+  if (view === "tracker" && tracker.tracker.config.configured && !tracker.tracker.items && !tracker.tracker.loading) tracker.load();
+}
+
 /** Show a task. Opens its most recent discussion, if it has one. */
 function selectTask(task) {
+  if (state.view !== "tasks") setView("tasks");
   Object.assign(state, { task: { project: task.project, id: task.id }, current: null, draft: null, form: null, running: false, spent: 0 });
   const latest = sessionsOf(task)[0];
   if (latest) return openSession(latest.id);
@@ -268,6 +291,7 @@ function selectTask(task) {
 async function openSession(id) {
   try {
     const data = await api("sessions/" + id);
+    if (state.view !== "tasks") setView("tasks");
     Object.assign(state, {
       task: { project: data.meta.project, id: data.meta.task },
       current: id,
@@ -407,6 +431,21 @@ $("composer").onsubmit = async (e) => {
 
 $("stop").onclick = () => api(`sessions/${state.current}/interrupt`, {}).catch((e) => notice(e.message));
 
+$("tab-tasks").onclick = () => setView("tasks");
+$("tab-tracker").onclick = () => setView("tracker");
+tracker.connect({
+  tasks: () => state.tasks,
+  defaultFolder: () => state.defaultFolder,
+  render: () => {
+    renderTasks();
+    renderTaskPanel();
+  },
+  openTask: (task) => {
+    upsert(state.tasks, task, sameTask);
+    selectTask(task);
+  },
+});
+
 $("new-task").onclick = () => {
   state.form = "new";
   renderTaskPanel();
@@ -435,12 +474,16 @@ async function start() {
       defaultFolder: data.default_cwd,
       providers: Object.fromEntries(data.providers.map((p) => [p.name, p])),
     });
+    tracker.tracker.config = data.tracker;
     transcript.load([], [], t("pickDiscussion"));
     const [project, id, session] = location.hash.slice(1).split("/");
     const task = state.tasks.find((x) => sameTask(x, { project, id }));
     if (session && state.sessions.some((s) => s.id === session)) await openSession(session);
     else if (task) selectTask(task);
-    else renderAll();
+    else {
+      renderAll();
+      if (state.view === "tracker") setView("tracker");
+    }
     subscribe({ onEvent, onOpen: () => notice(""), onError: () => notice(t("lostConnection")) });
   } catch (e) {
     notice(e.message);

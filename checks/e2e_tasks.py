@@ -7,7 +7,7 @@ answering the first question form and declining everything else. It uses a littl
 import json, os, re, subprocess, sys, threading, time, urllib.request, urllib.error
 BIN, HOME, CWD = sys.argv[1:4]
 env = dict(os.environ, WORKBENCH_NO_OPEN="1", WORKBENCH_HOME=HOME, WORKBENCH_PORT="4396")
-p = subprocess.Popen([BIN], stdout=subprocess.PIPE, text=True, env=env, cwd=CWD)
+p = subprocess.Popen([os.path.abspath(BIN)], stdout=subprocess.PIPE, text=True, env=env, cwd=CWD)
 for line in p.stdout:
     m = re.search(r"(http://127\.0\.0\.1:\d+)/\?token=(\w+)", line)
     if m: base, token = m.groups(); break

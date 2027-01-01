@@ -4,6 +4,10 @@
 //!   POST /api/tasks                          {folder, title, description}
 //!   POST /api/tasks/{project}/{task}         {title?, description?}
 //!   GET  /api/tasks/{project}/{task}/prompt/{stage}   the stage prompt filled in with the task
+//!   GET  /api/tracker                        the Azure DevOps connection and its query
+//!   POST /api/tracker                        {organization, project, query?}
+//!   GET  /api/tracker/items                  work items from Azure DevOps (runs `az`)
+//!   POST /api/tracker/import                 {id, folder}: make a task out of a work item
 //!   POST /api/sessions                       {provider, project, task, stage, settings}
 //!   GET  /api/sessions/{id}                  transcript, pending requests, status
 //!   POST /api/sessions/{id}/send             {text}
@@ -77,6 +81,18 @@ fn route(hub: &Arc<Hub>, config: &Config, method: &str, segments: &[&str], body:
         ("GET", ["tasks", project, task, "prompt", stage]) => {
             hub.stage_prompt(project, task, stage).map(|text| json!({ "text": text }))
         }
+        ("GET", ["tracker"]) => Ok(hub.tracker()),
+        ("POST", ["tracker"]) => hub.set_tracker(body),
+        ("GET", ["tracker", "items"]) => hub
+            .tracker_items()
+            .map(|items| json!({ "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() })),
+        ("POST", ["tracker", "import"]) => {
+            let folder = Some(text("folder").trim()).filter(|f| !f.is_empty()).unwrap_or(&config.default_cwd);
+            match body["id"].as_u64() {
+                Some(id) => hub.import_item(folder, id).map(|task| task.to_json()),
+                None => Err("`id` must be the number of a work item".into()),
+            }
+        }
         ("POST", ["sessions"]) => hub
             .create(text("provider"), text("project"), text("task"), text("stage"), &body["settings"])
             .map(|meta| meta.to_json()),
@@ -107,6 +123,7 @@ fn state(hub: &Hub, config: &Config) -> Value {
         "sessions": sessions,
         "providers": hub.providers().iter().map(|p| p.to_json()).collect::<Vec<_>>(),
         "stages": hub.stages().iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+        "tracker": hub.tracker(),
         "default_cwd": config.default_cwd,
     })
 }

@@ -31,6 +31,11 @@ aside { border-right: 1px solid var(--line); display: flex; flex-direction: colu
 .brand { display: flex; align-items: center; justify-content: space-between; padding: 0 4px; }
 .brand h1 { font-size: 15px; margin: 0; letter-spacing: .02em; }
 .brand select { width: auto; padding: 2px 4px; font-size: 12px; color: var(--muted); }
+.tabs { display: flex; gap: 4px; }
+.tabs button { flex: 1; font-size: 13px; padding: 4px 6px; color: var(--muted); }
+.tabs button[aria-current=true] { border-color: var(--accent); color: var(--text); }
+.bar { display: flex; gap: 6px; padding: 0 0 4px; }
+.bar button { font-size: 13px; padding: 3px 10px; }
 #tasks { overflow-y: auto; flex: 1; display: grid; gap: 4px; align-content: start; padding-bottom: 10px; }
 .project { padding: 10px 6px 2px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em;
            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -60,6 +65,12 @@ aside { border-right: 1px solid var(--line); display: flex; flex-direction: colu
 .task-form { display: grid; gap: 12px; }
 .task-form label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
 .task-form textarea { resize: vertical; }
+.task-form h2 { margin: 0; }
+.task-form .hint { margin: 0; }
+.task-form small { font-size: 12px; }
+.task-head a { font-size: 13px; white-space: nowrap; }
+pre.query { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.hint.error { color: var(--error); white-space: pre-wrap; overflow-wrap: anywhere; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
 /* ---- conversation ---- */

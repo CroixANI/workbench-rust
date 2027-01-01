@@ -11,6 +11,7 @@
 //!   WORKBENCH_UI_DIR        serve UI files from this folder instead of the built-in copy
 //!   WORKBENCH_CLAUDE_BIN    full path to the Claude Code CLI
 //!   WORKBENCH_COPILOT_BIN   full path to the Copilot CLI
+//!   WORKBENCH_AZ_BIN        full path to the Azure CLI (`az`), used for Azure DevOps work items
 
 mod api;
 mod assets;
