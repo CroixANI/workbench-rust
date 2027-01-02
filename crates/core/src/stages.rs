@@ -1,12 +1,11 @@
 //! Stages: the kinds of work done on a task (refinement, research, grilling,
-//! ...). A stage is a name plus a prompt file; starting a discussion at a stage
-//! puts that prompt, filled in with the task, in front of the user to edit.
+//! ...). A stage is a name plus a prompt file; sending a message at a stage
+//! sends that prompt, filled in with the chat and the user's message.
 //!
 //! The list lives in `<home>/config.json`, so stages can be added, renamed or
 //! pointed at other files (for example a skill's Markdown file) without a new
 //! build. Defaults are written on first run and never overwritten afterwards.
 
-use crate::task::Task;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -76,22 +75,31 @@ pub fn load(home: &Path) -> io::Result<Vec<Stage>> {
         .collect())
 }
 
-/// The stage's prompt with the task filled in. Placeholders:
-/// `{{task.id}}`, `{{task.title}}`, `{{task.description}}`, `{{task.folder}}`.
-pub fn render(stage: &Stage, task: &Task, task_folder: &Path) -> Result<String, String> {
-    let template = fs::read_to_string(&stage.prompt)
-        .map_err(|e| format!("cannot read the prompt file {}: {e}", stage.prompt.display()))?;
-    Ok(fill(&template, task, task_folder))
+/// What a prompt is filled in with.
+pub struct Filling<'a> {
+    /// The chat's id, e.g. `WB-41`.
+    pub id: &'a str,
+    pub title: &'a str,
+    /// The user's message.
+    pub message: &'a str,
+    pub folder: &'a Path,
 }
 
-/// The description goes in last, so placeholders inside it stay as typed.
-fn fill(template: &str, task: &Task, task_folder: &Path) -> String {
-    let description = if task.description.trim().is_empty() { "(no description yet)" } else { task.description.trim() };
+/// The stage's prompt filled in. Placeholders:
+/// `{{task.id}}`, `{{task.title}}`, `{{task.description}}`, `{{task.folder}}`.
+pub fn render(stage: &Stage, filling: &Filling) -> Result<String, String> {
+    let template = fs::read_to_string(&stage.prompt)
+        .map_err(|e| format!("cannot read the prompt file {}: {e}", stage.prompt.display()))?;
+    Ok(fill(&template, filling))
+}
+
+/// The message goes in last, so placeholders inside it stay as typed.
+fn fill(template: &str, filling: &Filling) -> String {
     template
-        .replace("{{task.id}}", &task.id)
-        .replace("{{task.title}}", &task.title)
-        .replace("{{task.folder}}", &task_folder.to_string_lossy())
-        .replace("{{task.description}}", description)
+        .replace("{{task.id}}", filling.id)
+        .replace("{{task.title}}", filling.title)
+        .replace("{{task.folder}}", &filling.folder.to_string_lossy())
+        .replace("{{task.description}}", filling.message.trim())
 }
 
 #[cfg(test)]
@@ -99,22 +107,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placeholders_are_filled_and_task_text_is_not_reinterpreted() {
-        let task = Task {
-            id: "local-1".into(),
-            project: "p".into(),
-            title: "Retry on timeout".into(),
-            description: "Mentions {{task.id}} literally".into(),
-            source: json!({ "kind": "local" }),
-            created: 0,
-            updated: 0,
+    fn placeholders_are_filled_and_the_message_is_not_reinterpreted() {
+        let filling = Filling {
+            id: "WB-1",
+            title: "Retry on timeout",
+            message: "Mentions {{task.id}} literally",
+            folder: Path::new("/data/t"),
         };
-        let text = fill(
-            "# {{task.id}} {{task.title}}\n{{task.description}}\nFiles: {{task.folder}}",
-            &task,
-            Path::new("/data/t"),
-        );
-        assert_eq!(text, "# local-1 Retry on timeout\nMentions {{task.id}} literally\nFiles: /data/t");
+        let text = fill("# {{task.id}} {{task.title}}\n{{task.description}}\nFiles: {{task.folder}}", &filling);
+        assert_eq!(text, "# WB-1 Retry on timeout\nMentions {{task.id}} literally\nFiles: /data/t");
     }
 
     #[test]

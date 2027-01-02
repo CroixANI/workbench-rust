@@ -69,44 +69,44 @@ impl ProviderSpec {
     }
 }
 
-/// A provider's only way to talk back: scoped to its own session.
+/// A provider's only way to talk back: scoped to its own chat.
 #[derive(Clone)]
 pub struct Sink {
     hub: Arc<Hub>,
-    session: String,
+    chat: String,
 }
 
 impl Sink {
-    pub(crate) fn new(hub: Arc<Hub>, session: String) -> Sink {
-        Sink { hub, session }
+    pub(crate) fn new(hub: Arc<Hub>, chat: String) -> Sink {
+        Sink { hub, chat }
     }
 
     pub fn emit(&self, event: Event) {
-        self.hub.emit(&self.session, event);
+        self.hub.emit(&self.chat, event);
     }
 
     pub fn cwd(&self) -> String {
-        self.hub.session(&self.session).map(|s| s.cwd).unwrap_or_else(|| ".".into())
+        self.hub.chat(&self.chat).map(|c| c.cwd).unwrap_or_else(|| ".".into())
     }
 
-    /// The task's own folder, where notes and results about it are kept. It is
-    /// usually outside the project folder, so the assistant needs to be told.
+    /// The chat's own folder, where notes and results about the work are kept.
+    /// It is outside the project folder, so the assistant needs to be told.
     pub fn task_folder(&self) -> Option<String> {
-        self.hub.task_folder(&self.session)
+        self.hub.chat(&self.chat).map(|_| self.hub.chat_folder(&self.chat).to_string_lossy().into_owned())
     }
 
     /// The chosen value of one of the provider's options, unless it is the default.
     pub fn setting(&self, option: &str) -> Option<String> {
-        let settings = self.hub.session(&self.session)?.settings;
+        let settings = self.hub.chat(&self.chat)?.settings;
         settings[option].as_str().filter(|v| !v.is_empty()).map(String::from)
     }
 
     /// The backend's own conversation id saved earlier, if any.
     pub fn resume_id(&self) -> Option<String> {
-        self.hub.session(&self.session).and_then(|s| s.resume_id)
+        self.hub.chat(&self.chat).and_then(|c| c.resume_id)
     }
 
     pub fn set_resume_id(&self, resume_id: &str) {
-        self.hub.set_resume_id(&self.session, resume_id);
+        self.hub.set_resume_id(&self.chat, resume_id);
     }
 }

@@ -36,8 +36,11 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     // Saved to the transcript.
+    /// `sent` is what the assistant actually received when the program added
+    /// something to the user's text (a stage prompt, attached work items).
     User {
         text: String,
+        sent: Option<String>,
     },
     Assistant {
         text: String,
@@ -54,6 +57,10 @@ pub enum Event {
     },
     Error {
         text: String,
+    },
+    /// A work item the user mentioned by bare number: offered, not attached.
+    Suggestion {
+        item: Value,
     },
     /// What one finished turn consumed. For subscription logins the cost is
     /// the list-price estimate the CLI reports, not money actually charged.
@@ -82,17 +89,16 @@ pub enum Event {
     RequestDone {
         request_id: String,
     },
-    /// A session was created or its metadata changed.
-    Session {
-        meta: Value,
+    /// A chat was created or something about it changed. On the wire the
+    /// chat itself is in `data`.
+    Chat {
+        chat: Value,
     },
+    /// A chat and its folder were deleted.
+    Removed,
     /// A project was created.
     Project {
         project: Value,
-    },
-    /// A task was created or changed.
-    Task {
-        task: Value,
     },
 }
 
@@ -104,15 +110,16 @@ impl Event {
             Event::Tool { .. } => "tool",
             Event::ToolResult { .. } => "tool_result",
             Event::Error { .. } => "error",
+            Event::Suggestion { .. } => "suggestion",
             Event::Usage { .. } => "usage",
             Event::Delta { .. } => "delta",
             Event::Info { .. } => "info",
             Event::Status { .. } => "status",
             Event::Request(_) => "request",
             Event::RequestDone { .. } => "request_done",
-            Event::Session { .. } => "session",
+            Event::Chat { .. } => "chat_changed",
+            Event::Removed => "removed",
             Event::Project { .. } => "project",
-            Event::Task { .. } => "task",
         }
     }
 
@@ -126,16 +133,29 @@ impl Event {
                 | Event::Tool { .. }
                 | Event::ToolResult { .. }
                 | Event::Error { .. }
+                | Event::Suggestion { .. }
                 | Event::Usage { .. }
         )
     }
 
-    /// The wire and on-disk form: a flat JSON object with `type`, `session`, `ts`.
-    pub fn to_json(&self, session: &str, ts: u64) -> Value {
-        let body = match self {
-            Event::User { text } | Event::Assistant { text } | Event::Error { text } | Event::Delta { text } => {
-                json!({ "text": text })
-            }
+    /// The wire and on-disk form: a flat JSON object with `type`, `chat`, `ts`.
+    pub fn to_json(&self, chat: &str, ts: u64) -> Value {
+        let mut object = match self.body() {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        object.insert("type".into(), json!(self.kind()));
+        object.insert("chat".into(), json!(chat));
+        object.insert("ts".into(), json!(ts));
+        Value::Object(object)
+    }
+
+    fn body(&self) -> Value {
+        match self {
+            Event::User { text, sent } => json!({ "text": text, "sent": sent }),
+            Event::Assistant { text } | Event::Error { text } | Event::Delta { text } => json!({ "text": text }),
+            Event::Suggestion { item } => json!({ "item": item }),
+            Event::Removed => json!({}),
             Event::Tool { id, name, input } => json!({ "id": id, "name": name, "input": input }),
             Event::ToolResult { id, text, is_error } => json!({ "id": id, "text": text, "is_error": is_error }),
             Event::Info { model, auth } => json!({ "model": model, "auth": auth }),
@@ -148,9 +168,8 @@ impl Event {
                 "options": r.choices.iter().map(|c| json!({ "id": c.id, "name": c.name, "kind": c.kind })).collect::<Vec<_>>(),
             }),
             Event::RequestDone { request_id } => json!({ "request_id": request_id }),
-            Event::Session { meta } => json!({ "meta": meta }),
+            Event::Chat { chat } => json!({ "data": chat }),
             Event::Project { project } => json!({ "project": project }),
-            Event::Task { task } => json!({ "task": task }),
             Event::Usage {
                 cost_usd,
                 input_tokens,
@@ -164,15 +183,7 @@ impl Event {
                 "cache_read_tokens": cache_read_tokens, "cache_write_tokens": cache_write_tokens,
                 "duration_ms": duration_ms, "model": model,
             }),
-        };
-        let mut object = match body {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
-        object.insert("type".into(), json!(self.kind()));
-        object.insert("session".into(), json!(session));
-        object.insert("ts".into(), json!(ts));
-        Value::Object(object)
+        }
     }
 }
 
@@ -185,13 +196,13 @@ mod tests {
         let event = Event::ToolResult { id: "t1".into(), text: "done".into(), is_error: false };
         assert_eq!(
             event.to_json("s1", 7),
-            json!({ "type": "tool_result", "session": "s1", "ts": 7, "id": "t1", "text": "done", "is_error": false })
+            json!({ "type": "tool_result", "chat": "s1", "ts": 7, "id": "t1", "text": "done", "is_error": false })
         );
     }
 
     #[test]
     fn only_conversation_content_is_saved() {
-        assert!(Event::User { text: "hi".into() }.is_saved());
+        assert!(Event::User { text: "hi".into(), sent: None }.is_saved());
         assert!(!Event::Delta { text: "h".into() }.is_saved());
         assert!(!Event::Status { running: true }.is_saved());
     }

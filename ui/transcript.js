@@ -1,14 +1,16 @@
 // The conversation view. One entry in `renderers` per event type: to show a
 // new kind of event, add a function there.
 
-import { $, el } from "./dom.js";
+import { api } from "./api.js";
+import { $, el, link, notice } from "./dom.js";
 import { t } from "./i18n.js";
+import { glyph, kindLabel } from "./icons.js";
 import { markdown } from "./markdown.js";
-import { requestCard } from "./requests.js";
+import { button } from "./overlay.js";
+import { state } from "./state.js";
 
 const log = $("log");
 const tools = new Map(); // tool call id -> its <details>
-const requests = new Map(); // request id -> its card
 const live = { node: null, text: "", frame: 0 }; // the assistant message being streamed
 
 const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
@@ -40,6 +42,11 @@ function summarize(input) {
 const renderers = {
   user(ev) {
     append(el("div", "msg user", ev.text));
+    if (!ev.sent) return;
+    // What the program added to the message (a stage prompt, attached items) is never hidden.
+    const sent = el("details", "sent");
+    sent.append(el("summary", "mu sm", t("whatWasSent")), el("pre", "", ev.sent));
+    append(sent);
   },
   assistant(ev) {
     dropLive();
@@ -81,33 +88,45 @@ const renderers = {
     dropLive();
     append(el("div", "error", ev.text));
   },
-  request(ev) {
-    if (requests.has(ev.request_id)) return;
-    const card = requestCard(ev);
-    requests.set(ev.request_id, card);
-    append(card);
-    scrollToEnd();
-  },
-  request_done(ev) {
-    requests.get(ev.request_id)?.remove();
-    requests.delete(ev.request_id);
+  suggestion(ev) {
+    append(suggestion(ev));
   },
 };
+
+/** "You mentioned #4120. Attach it?": a guess is offered, never applied by itself. */
+function suggestion(ev) {
+  const item = ev.item;
+  const card = el("div", "card suggest");
+  const text = el("div", "grow");
+  text.append(el("span", "", t("mentioned", { id: item.id, kind: kindLabel(item.kind), title: item.title, state: item.state }) + " "));
+  const open = link(item.url, t("open") + " ↗");
+  if (open) text.append(open);
+  const attached = () => state.chats.get(ev.chat)?.items?.some((i) => i.id === item.id);
+  const attach = button(t(attached() ? "attached" : "attach"), "pri", async () => {
+    attach.disabled = true;
+    try {
+      await api(`chats/${ev.chat}/attach`, { item: item.id });
+      attach.textContent = t("attached");
+    } catch (e) {
+      notice(e.message);
+      attach.disabled = false;
+    }
+  });
+  attach.disabled = Boolean(attached());
+  card.append(glyph(item.kind), text, attach);
+  return card;
+}
 
 export function show(ev) {
   renderers[ev.type]?.(ev);
 }
 
-/** Replace the view with a discussion's saved events and waiting requests.
- *  `emptyText` is shown while there is nothing to show. */
-export function load(events, pending, emptyText) {
+/** Replace the view with a chat's saved events. */
+export function load(events) {
   dropLive();
   tools.clear();
-  requests.clear();
   log.replaceChildren();
-  if (!events.length && emptyText) log.append(el("p", "empty", emptyText));
   events.forEach(show);
-  pending.forEach(show);
   scrollToEnd();
 }
 

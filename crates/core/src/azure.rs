@@ -1,4 +1,4 @@
-//! Azure DevOps as the place tasks come from.
+//! Azure DevOps as the place work items come from.
 //!
 //! Work items are read with the official `az` CLI (`az boards ...`), started as
 //! a child process: the program never sees a password or a token, `az login` is
@@ -8,7 +8,6 @@
 //! Settings live under `"azure"` in `config.json`:
 //!   organization   https://dev.azure.com/<name>
 //!   project        the project's name
-//!   query          WIQL for the list; empty means `default_query`
 
 use crate::process;
 use serde_json::{json, Value};
@@ -19,22 +18,17 @@ const ENV_KEY: &str = "WORKBENCH_AZ_BIN";
 pub struct AzureConfig {
     pub organization: String,
     pub project: String,
-    pub query: String,
 }
 
 impl AzureConfig {
     pub fn from_json(v: &Value) -> AzureConfig {
         let text = |key: &str| v[key].as_str().unwrap_or("").trim().to_string();
-        AzureConfig {
-            organization: text("organization").trim_end_matches('/').to_string(),
-            project: text("project"),
-            query: text("query"),
-        }
+        AzureConfig { organization: text("organization").trim_end_matches('/').to_string(), project: text("project") }
     }
 
     /// What is saved in `config.json`.
     pub fn to_json(&self) -> Value {
-        json!({ "organization": self.organization, "project": self.project, "query": self.query })
+        json!({ "organization": self.organization, "project": self.project })
     }
 
     pub fn is_set(&self) -> bool {
@@ -51,29 +45,31 @@ impl AzureConfig {
         Ok(())
     }
 
-    /// The WIQL that will be run: the user's own, or the default for the project.
-    pub fn effective_query(&self) -> String {
-        if self.query.is_empty() {
-            default_query(&self.project)
-        } else {
-            self.query.clone()
-        }
-    }
-
     /// The page of a work item in the browser.
     pub fn web_url(&self, id: u64) -> String {
         format!("{}/{}/_workitems/edit/{id}", self.organization, encode_path(&self.project))
     }
 }
 
-/// Open work assigned to the signed-in user, most recently changed first.
-/// The project is written out: `az` does not fill in the `@project` macro.
-pub fn default_query(project: &str) -> String {
+/// How many search results are kept: the most recently changed ones.
+const SEARCH_LIMIT: usize = 20;
+
+/// WIQL for work items whose title contains the text, or whose number it is,
+/// most recently changed first. The project is written out: `az` does not
+/// fill in the `@project` macro.
+pub fn search_query(project: &str, text: &str) -> String {
+    let quoted = |value: &str| value.replace('\'', "''");
+    let text = text.trim();
+    let by_number = match text.trim_start_matches('#').parse::<u64>() {
+        Ok(id) => format!(" or [System.Id] = {id}"),
+        Err(_) => String::new(),
+    };
     format!(
-        "select [System.Id], [System.WorkItemType], [System.Title], [System.State], [System.AssignedTo], \
-         [System.Description] from WorkItems where [System.TeamProject] = '{}' and [System.AssignedTo] = @Me \
-         and [System.State] not in ('Closed', 'Done', 'Removed') order by [System.ChangedDate] desc",
-        project.replace('\'', "''")
+        "select [System.Id], [System.WorkItemType], [System.Title], [System.State] from WorkItems \
+         where [System.TeamProject] = '{}' and ([System.Title] contains '{}'{by_number}) \
+         and [System.State] <> 'Removed' order by [System.ChangedDate] desc",
+        quoted(project),
+        quoted(text)
     )
 }
 
@@ -100,19 +96,20 @@ impl WorkItem {
         })
     }
 
-    /// What a task remembers about where it came from.
-    pub fn source(&self, config: &AzureConfig) -> Value {
-        json!({
-            "kind": "azure", "organization": config.organization, "project": config.project,
-            "id": self.id, "type": self.kind, "state": self.state, "rev": self.rev, "url": self.url,
-        })
+    /// The item as a file an assistant can read: what it is, then its text.
+    pub fn to_markdown(&self) -> String {
+        let description = if self.description.is_empty() { "(no description)" } else { self.description.as_str() };
+        format!(
+            "# {} {}: {}\n\nState: {}\nLink: {}\n\n{}\n",
+            self.kind, self.id, self.title, self.state, self.url, description
+        )
     }
 }
 
-/// The work items the configured query returns. `az` prints an empty result as
+/// Work items found by title or number. `az` prints an empty result as
 /// nothing at all, not as `[]`.
-pub fn list(config: &AzureConfig) -> Result<Vec<WorkItem>, String> {
-    let wiql = config.effective_query();
+pub fn search(config: &AzureConfig, text: &str) -> Result<Vec<WorkItem>, String> {
+    let wiql = search_query(&config.project, text);
     let out = az(&["boards", "query", "--org", &config.organization, "--wiql", &wiql])?;
     let printed_nothing = out.trim().is_empty();
     if printed_nothing {
@@ -120,7 +117,9 @@ pub fn list(config: &AzureConfig) -> Result<Vec<WorkItem>, String> {
     }
     let parsed: Value =
         serde_json::from_str(&out).map_err(|e| format!("az printed something that is not JSON: {e}"))?;
-    Ok(parse_list(&parsed, config))
+    let mut items = parse_list(&parsed, config);
+    items.truncate(SEARCH_LIMIT);
+    Ok(items)
 }
 
 /// One work item with all its fields, as it is right now.
@@ -401,11 +400,7 @@ mod tests {
     use super::*;
 
     fn config() -> AzureConfig {
-        AzureConfig {
-            organization: "https://dev.azure.com/example".into(),
-            project: "Scheduling Assistant".into(),
-            query: String::new(),
-        }
+        AzureConfig { organization: "https://dev.azure.com/example".into(), project: "Scheduling Assistant".into() }
     }
 
     // The shape `az boards query -o json` prints (azure-cli 2.90), people renamed.
@@ -445,13 +440,13 @@ mod tests {
     }
 
     #[test]
-    fn source_names_the_tracker_and_the_item_without_personal_data() {
+    fn an_item_reads_as_a_file_without_personal_data() {
         let items = parse_list(&serde_json::from_str(QUERY_OUTPUT).unwrap(), &config());
-        let source = items[0].source(&config());
-        assert_eq!(source["kind"], "azure");
-        assert_eq!(source["id"], 53);
-        assert_eq!(source["type"], "Task");
-        assert!(!source.to_string().contains("example.com"));
+        let file = items[0].to_markdown();
+        assert!(file.starts_with("# Task 53: T: [BE] Add User entity\n\nState: New\nLink: https://"));
+        assert!(file.contains("1. Ensure that `User` class"));
+        assert!(!file.contains("example.com") && !file.contains("Alex"));
+        assert!(items[1].to_markdown().ends_with("(no description)\n"));
     }
 
     #[test]
@@ -498,11 +493,11 @@ mod tests {
     }
 
     #[test]
-    fn default_query_names_the_project_safely() {
-        let wiql = default_query("Bob's project");
+    fn search_names_the_project_and_the_text_safely() {
+        let wiql = search_query("Bob's project", " it's ");
         assert!(wiql.contains("[System.TeamProject] = 'Bob''s project'"));
-        assert!(wiql.contains("@Me"));
-        assert_eq!(config().effective_query(), default_query("Scheduling Assistant"));
+        assert!(wiql.contains("[System.Title] contains 'it''s')"));
+        assert!(search_query("P", "#4120").contains("contains '#4120' or [System.Id] = 4120)"));
     }
 
     #[test]
