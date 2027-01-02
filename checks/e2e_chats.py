@@ -4,7 +4,7 @@ Usage: python3 checks/e2e_chats.py <workbench binary>
 It costs nothing and needs no login, so `checks/all.sh` and CI run it. It starts chats, attaches
 work items, answers a question form and a permission request, settles, renames and removes.
 """
-import os, sys, tempfile
+import os, shutil, sys, tempfile
 from harness import HERE, Program
 
 home = tempfile.mkdtemp(prefix="workbench-e2e-")
@@ -81,4 +81,6 @@ try:
     state = call("state")
     check("a removed number is not given out again", state["next_number"] == 3 and [c["id"] for c in state["chats"]] == ["WB-1"])
 finally:
-    sys.exit(app.stop())
+    result = app.stop()
+    shutil.rmtree(home, ignore_errors=True)
+    sys.exit(result)
