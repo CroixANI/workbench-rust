@@ -3,12 +3,13 @@
 //!
 //!   <root>/projects/<project>/project.json
 //!   <root>/chats/counter                    the highest chat number ever given out
-//!   <root>/chats/WB-41/chat.json
-//!   <root>/chats/WB-41/transcript.jsonl
+//!   <root>/chats/WB-41/.workbench/chat.json
+//!   <root>/chats/WB-41/.workbench/transcript.jsonl
 //!   <root>/chats/WB-41/items/4120.md        an attached work item, as text
 //!
 //! A chat owns its folder: the assistant's notes and results are more files
-//! next to `chat.json`. The rest of the core only uses the methods below, so a
+//! in it. The program's own files sit apart in `.workbench`, so an assistant
+//! looking through the folder finds the work and not its own conversation. The rest of the core only uses the methods below, so a
 //! different storage stays inside this file.
 
 use crate::chat::{id_of, Chat};
@@ -31,6 +32,21 @@ pub struct OldDiscussion {
 
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// The folder inside a chat's folder that holds the program's own files.
+const SERVICE_DIR: &str = ".workbench";
+
+/// Chats saved before the program's files had a folder of their own kept
+/// them at the top of the chat's folder: move them where they belong.
+fn tuck_service_files(chat_dir: &Path) {
+    let service = chat_dir.join(SERVICE_DIR);
+    if !chat_dir.join("chat.json").exists() || fs::create_dir_all(&service).is_err() {
+        return;
+    }
+    for name in ["chat.json", "transcript.jsonl"] {
+        let _ = fs::rename(chat_dir.join(name), service.join(name));
+    }
 }
 
 fn subfolders(dir: &Path) -> Vec<PathBuf> {
@@ -58,6 +74,11 @@ impl Store {
         self.root.join("chats").join(id_of(number))
     }
 
+    /// Where the program keeps its own files about a chat.
+    fn service_dir(&self, number: u64) -> PathBuf {
+        self.chat_dir(number).join(SERVICE_DIR)
+    }
+
     pub fn projects(&self) -> Vec<Project> {
         subfolders(&self.root.join("projects"))
             .iter()
@@ -74,12 +95,15 @@ impl Store {
     pub fn chats(&self) -> Vec<Chat> {
         subfolders(&self.root.join("chats"))
             .iter()
-            .filter_map(|dir| Chat::from_json(&read_json(&dir.join("chat.json"))?))
+            .filter_map(|dir| {
+                tuck_service_files(dir);
+                Chat::from_json(&read_json(&dir.join(SERVICE_DIR).join("chat.json"))?)
+            })
             .collect()
     }
 
     pub fn save_chat(&self, chat: &Chat) -> io::Result<()> {
-        let dir = self.chat_dir(chat.number);
+        let dir = self.service_dir(chat.number);
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("chat.json"), chat.to_json().to_string())
     }
@@ -115,13 +139,13 @@ impl Store {
     }
 
     pub fn append(&self, number: u64, line: &str) -> io::Result<()> {
-        let path = self.chat_dir(number).join("transcript.jsonl");
+        let path = self.service_dir(number).join("transcript.jsonl");
         let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(file, "{line}")
     }
 
     pub fn transcript(&self, number: u64) -> Vec<Value> {
-        fs::read_to_string(self.chat_dir(number).join("transcript.jsonl"))
+        fs::read_to_string(self.service_dir(number).join("transcript.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -130,7 +154,7 @@ impl Store {
 
     /// How many events the transcript holds: the `seq` of the next one.
     pub fn transcript_len(&self, number: u64) -> u64 {
-        fs::read_to_string(self.chat_dir(number).join("transcript.jsonl"))
+        fs::read_to_string(self.service_dir(number).join("transcript.jsonl"))
             .map(|text| text.lines().count() as u64)
             .unwrap_or(0)
     }
@@ -158,10 +182,35 @@ impl Store {
         self.save_chat(chat)?;
         let transcript = old.dir.join("transcript.jsonl");
         if transcript.exists() {
-            fs::rename(transcript, self.chat_dir(chat.number).join("transcript.jsonl"))?;
+            fs::rename(transcript, self.service_dir(chat.number).join("transcript.jsonl"))?;
         }
         fs::remove_file(old.dir.join("session.json"))?;
         let _ = fs::remove_dir(&old.dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::random_hex;
+
+    #[test]
+    fn service_files_at_the_top_of_a_chat_folder_are_moved_aside() {
+        let root = std::env::temp_dir().join(format!("workbench-store-{}", random_hex(1)));
+        let old = root.join("chats/WB-3");
+        fs::create_dir_all(old.join("items")).unwrap();
+        let chat = r#"{"number": 3, "title": "Old", "provider": "claude", "cwd": "/src"}"#;
+        fs::write(old.join("chat.json"), chat).unwrap();
+        fs::write(old.join("transcript.jsonl"), "{\"type\":\"user\",\"text\":\"hi\"}\n").unwrap();
+        fs::write(old.join("notes.md"), "mine").unwrap();
+
+        let store = Store::open(root.clone()).unwrap();
+        assert_eq!(store.chats()[0].title, "Old");
+        assert_eq!(store.transcript(3)[0]["text"], "hi");
+        assert!(!old.join("chat.json").exists() && !old.join("transcript.jsonl").exists());
+        assert!(old.join(".workbench/chat.json").exists() && old.join("notes.md").exists());
+        assert_eq!(store.chats().len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

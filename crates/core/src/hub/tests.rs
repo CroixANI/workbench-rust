@@ -71,7 +71,11 @@ fn a_chat_starts_with_a_number_a_folder_and_a_title_from_its_first_message() {
     assert_eq!(events[0]["type"], "user");
     assert_eq!(events[0]["sent"], Value::Null);
     assert_eq!(events[1]["text"], "got: Rows with commas are dropped from the export.");
-    assert!(home.join("chats/WB-1/chat.json").exists());
+    assert!(home.join("chats/WB-1/.workbench/chat.json").exists());
+    assert!(home.join("chats/WB-1/.workbench/transcript.jsonl").exists());
+    let beside_the_work: Vec<_> =
+        fs::read_dir(home.join("chats/WB-1")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(beside_the_work, [".workbench"]);
     assert!(hub.start(new_chat(&home, "  ", "")).is_err());
     assert!(hub.start(NewChat { settings: json!({ "model": "huge" }), ..new_chat(&home, "x", "") }).is_err());
     fs::remove_dir_all(home).unwrap();
