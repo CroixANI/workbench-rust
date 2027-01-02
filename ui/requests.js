@@ -1,18 +1,20 @@
-// Cards for things the agent is waiting on: tool approvals and question forms.
+// What the assistant is waiting on, shown where the message field normally is:
+// a question to answer (one at a time) or a tool to allow.
 //
-// A question form is built from JSON: each question has a `type`, and each type
-// has one entry in `questionFields` that draws it and reads the answer back.
-// To support a new kind of question, add an entry there.
+// A question is drawn by its `type`: each type has one entry in `questionFields`
+// that draws it and reads the answer back. To support a new kind of question,
+// add an entry there.
 
 import { api } from "./api.js";
 import { el, notice } from "./dom.js";
 import { t, tOr } from "./i18n.js";
+import { button } from "./overlay.js";
 
-async function answer(ev, card, body) {
-  const buttons = card.querySelectorAll("button");
+async function answer(ev, dock, body) {
+  const buttons = dock.querySelectorAll("button");
   buttons.forEach((b) => (b.disabled = true));
   try {
-    await api(`sessions/${ev.session}/respond`, { request_id: ev.request_id, ...body });
+    await api(`chats/${ev.chat}/respond`, { request_id: ev.request_id, ...body });
     notice("");
   } catch (e) {
     notice(e.message);
@@ -20,92 +22,108 @@ async function answer(ev, card, body) {
   }
 }
 
+const stop = (ev) => api(`chats/${ev.chat}/interrupt`, {}).catch((e) => notice(e.message));
+
 /**
- * type -> { render(question, index) -> element, read(element, question) -> answer text, or "" if unanswered }
+ * type -> { render(question) -> element, read(element, question) -> answer text, or "" if unanswered }
  */
 export const questionFields = {
   // One or several of the offered options, or a free-text answer instead.
   choice: {
-    render(q, index) {
-      const box = el("div");
-      for (const option of q.options || []) {
-        const row = el("label", "option");
-        const input = el("input");
-        input.type = q.multiSelect ? "checkbox" : "radio";
-        input.name = "q" + index;
-        input.value = option.label;
-        row.append(input, el("span", "", option.label));
-        if (option.description) row.append(el("small", "", option.description));
+    render(q) {
+      const box = el("div", "opts");
+      (q.options || []).forEach((option, index) => {
+        const row = el("button", "opt");
+        row.type = "button";
+        row.dataset.value = option.label;
+        row.setAttribute("aria-pressed", "false");
+        row.append(el("span", "key", String(index + 1)), el("span", "", option.label));
+        if (option.description) row.append(el("span", "mu sm", option.description));
+        row.onclick = () => {
+          if (!q.multiSelect) box.querySelectorAll(".opt.sel").forEach((other) => other !== row && mark(other, false));
+          mark(row, !row.classList.contains("sel"));
+        };
         box.append(row);
-      }
-      const other = el("input", "other");
-      other.type = "text";
-      other.placeholder = t("otherAnswer");
-      other.setAttribute("aria-label", t("otherAnswer") + ": " + q.question);
-      box.append(other);
+      });
       return box;
     },
-    read(box, q) {
-      const picked = [...box.querySelectorAll("input:checked")].map((n) => n.value);
-      const other = box.querySelector("input.other").value.trim();
-      if (other && q.multiSelect) picked.push(other);
-      return other && !q.multiSelect ? other : picked.join(", ");
+    read(box, q, typed) {
+      const picked = [...box.querySelectorAll(".opt.sel")].map((n) => n.dataset.value);
+      if (typed && q.multiSelect) picked.push(typed);
+      return typed && !q.multiSelect ? typed : picked.join(", ");
     },
   },
 };
 
-function questionCard(ev) {
-  const card = el("form", "card");
+function mark(row, selected) {
+  row.classList.toggle("sel", selected);
+  row.setAttribute("aria-pressed", String(selected));
+  row.firstChild.textContent = selected ? "✓" : String([...row.parentNode.children].indexOf(row) + 1);
+}
+
+function questionDock(ev) {
+  const dock = el("form", "dock");
   const questions = ev.input?.questions || [];
-  const fields = questions.map((q, index) => {
+  const answers = {};
+  let at = 0;
+
+  const draw = () => {
+    const q = questions[at];
     const field = questionFields[q.type] || questionFields.choice;
-    const set = el("fieldset");
-    const body = field.render(q, index);
-    set.append(el("legend", "", q.header || t("question", { n: index + 1 })), el("p", "q", q.question), body);
-    card.append(set);
-    return { q, field, body };
-  });
+    const head = el("div", "dh");
+    head.append(el("strong", "grow", q.question), el("span", "mu sm", t(q.multiSelect ? "chooseAny" : "chooseOne")));
+    head.append(el("span", "wait sm", t("nOfM", { n: at + 1, m: questions.length })));
+    const body = field.render(q);
 
-  const actions = el("div", "actions");
-  const submit = el("button", "primary", t("sendAnswers"));
-  submit.type = "submit";
-  const skip = el("button", "", t("skipQuestions"));
-  skip.type = "button";
-  skip.onclick = () => answer(ev, card, { option_id: "deny", message: "The user chose not to answer these questions." });
-  actions.append(submit, skip);
-  card.append(actions);
-
-  card.onsubmit = (e) => {
-    e.preventDefault();
-    const answers = {};
-    for (const { q, field, body } of fields) {
-      const value = field.read(body, q);
-      if (!value) return notice(t("pleaseAnswer", { question: q.question }));
+    const own = el("input", "own");
+    own.type = "text";
+    own.placeholder = t("ownAnswer");
+    own.setAttribute("aria-label", t("ownAnswer"));
+    const last = at === questions.length - 1;
+    const next = button(t(last ? "sendAnswers" : "next"), "pri", null);
+    next.type = "submit";
+    const explain = button(t("explainThis"), "link acc", () =>
+      answer(ev, dock, { option_id: "deny", message: t("explainRequest", { question: q.question }) }),
+    );
+    const skip = button(t("skip"), "link", () => answer(ev, dock, { option_id: "deny", message: "The user chose not to answer these questions." }));
+    const foot = el("div", "df");
+    foot.append(own, explain, skip, button(t("stop"), "link", () => stop(ev)), next);
+    dock.replaceChildren(head, body, foot);
+    dock.onsubmit = (e) => {
+      e.preventDefault();
+      const value = field.read(body, q, own.value.trim());
+      if (!value) return notice(t("pleaseAnswer"));
+      notice("");
       answers[q.question] = value;
-    }
-    answer(ev, card, { option_id: "allow", answers });
+      if (!last) {
+        at += 1;
+        return draw();
+      }
+      answer(ev, dock, { option_id: "allow", answers });
+    };
   };
-  return card;
+  if (questions.length) draw();
+  return dock;
 }
 
-function permissionCard(ev) {
-  const card = el("section", "card");
-  const input = typeof ev.input === "string" ? ev.input : JSON.stringify(ev.input, null, 2);
-  card.append(el("h2", "", t("allowTool", { tool: ev.tool })), el("pre", "", input));
-  const actions = el("div", "actions");
+function permissionDock(ev) {
+  const dock = el("section", "dock");
+  const input = ev.input?.command ?? (typeof ev.input === "string" ? ev.input : JSON.stringify(ev.input, null, 2));
+  const head = el("div", "dh");
+  head.append(el("strong", "grow", t("allowTool", { tool: ev.tool })));
+  const foot = el("div", "df");
+  foot.append(el("span", "mu sm grow", t("nothingRuns")));
   for (const option of ev.options || []) {
-    const button = el("button", String(option.kind).startsWith("allow") ? "primary" : "", tOr("choice." + option.id, option.name));
-    button.type = "button";
-    button.onclick = () => answer(ev, card, { option_id: option.id });
-    actions.append(button);
+    const allow = String(option.kind).startsWith("allow");
+    foot.append(button(tOr("choice." + option.id, option.name), allow ? "pri" : "", () => answer(ev, dock, { option_id: option.id })));
   }
-  card.append(actions);
-  return card;
+  dock.append(head, el("pre", "mono", input), foot);
+  return dock;
 }
 
-/** request kind -> card builder */
-const cards = { questions: questionCard, permission: permissionCard };
+/** request kind -> dock builder */
+const docks = { questions: questionDock, permission: permissionDock };
 
-export function requestCard(ev) {
-  return (cards[ev.kind] || permissionCard)(ev);
+export function requestDock(ev) {
+  return (docks[ev.kind] || permissionDock)(ev);
 }

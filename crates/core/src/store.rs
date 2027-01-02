@@ -1,18 +1,18 @@
 //! Everything on disk. The layout is meant to be read by people and by other
-//! tools (an agent can be pointed at a task's folder):
+//! tools (an assistant is pointed at a chat's folder):
 //!
 //!   <root>/projects/<project>/project.json
-//!   <root>/projects/<project>/tasks/<task>/task.json
-//!   <root>/projects/<project>/tasks/<task>/discussions/<session>/session.json
-//!   <root>/projects/<project>/tasks/<task>/discussions/<session>/transcript.jsonl
+//!   <root>/chats/counter                    the highest chat number ever given out
+//!   <root>/chats/WB-41/chat.json
+//!   <root>/chats/WB-41/transcript.jsonl
+//!   <root>/chats/WB-41/items/4120.md        an attached work item, as text
 //!
-//! A task owns its folder: decisions, the agreed statement and usage reports
-//! will be more files next to `task.json`. The rest of the core only uses the
-//! methods below, so a different storage stays inside this file.
+//! A chat owns its folder: the assistant's notes and results are more files
+//! next to `chat.json`. The rest of the core only uses the methods below, so a
+//! different storage stays inside this file.
 
+use crate::chat::{id_of, Chat};
 use crate::project::Project;
-use crate::session::SessionMeta;
-use crate::task::Task;
 use serde_json::Value;
 use std::fs;
 use std::io::{self, Write};
@@ -22,11 +22,11 @@ pub struct Store {
     root: PathBuf,
 }
 
-/// A session saved by an earlier layout, with the files it consists of.
-pub struct Orphan {
-    pub meta: SessionMeta,
-    meta_file: PathBuf,
-    transcript_file: PathBuf,
+/// A discussion saved by the earlier layout (project → task → discussions).
+pub struct OldDiscussion {
+    pub task: Value,
+    pub session: Value,
+    dir: PathBuf,
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -41,6 +41,7 @@ fn subfolders(dir: &Path) -> Vec<PathBuf> {
 impl Store {
     pub fn open(root: PathBuf) -> io::Result<Store> {
         fs::create_dir_all(root.join("projects"))?;
+        fs::create_dir_all(root.join("chats"))?;
         Ok(Store { root })
     }
 
@@ -52,13 +53,9 @@ impl Store {
         self.root.join("projects").join(project)
     }
 
-    /// The folder that belongs to one task.
-    pub fn task_dir(&self, project: &str, task: &str) -> PathBuf {
-        self.project_dir(project).join("tasks").join(task)
-    }
-
-    fn session_dir(&self, meta: &SessionMeta) -> PathBuf {
-        self.task_dir(&meta.project, &meta.task).join("discussions").join(&meta.id)
+    /// The folder that belongs to one chat.
+    pub fn chat_dir(&self, number: u64) -> PathBuf {
+        self.root.join("chats").join(id_of(number))
     }
 
     pub fn projects(&self) -> Vec<Project> {
@@ -74,40 +71,57 @@ impl Store {
         fs::write(dir.join("project.json"), project.to_json().to_string())
     }
 
-    pub fn tasks(&self, project: &str) -> Vec<Task> {
-        subfolders(&self.project_dir(project).join("tasks"))
+    pub fn chats(&self) -> Vec<Chat> {
+        subfolders(&self.root.join("chats"))
             .iter()
-            .filter_map(|dir| Task::from_json(&read_json(&dir.join("task.json"))?))
+            .filter_map(|dir| Chat::from_json(&read_json(&dir.join("chat.json"))?))
             .collect()
     }
 
-    pub fn save_task(&self, task: &Task) -> io::Result<()> {
-        let dir = self.task_dir(&task.project, &task.id);
+    pub fn save_chat(&self, chat: &Chat) -> io::Result<()> {
+        let dir = self.chat_dir(chat.number);
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("task.json"), task.to_json().to_string())
+        fs::write(dir.join("chat.json"), chat.to_json().to_string())
     }
 
-    pub fn sessions(&self, task: &Task) -> Vec<SessionMeta> {
-        subfolders(&self.task_dir(&task.project, &task.id).join("discussions"))
-            .iter()
-            .filter_map(|dir| SessionMeta::from_json(&read_json(&dir.join("session.json"))?))
-            .collect()
+    /// Delete a chat's folder with everything in it.
+    pub fn remove_chat(&self, number: u64) -> io::Result<()> {
+        fs::remove_dir_all(self.chat_dir(number))
     }
 
-    pub fn save_session(&self, meta: &SessionMeta) -> io::Result<()> {
-        let dir = self.session_dir(meta);
+    /// The highest chat number ever given out, so a removed chat's number is not used again.
+    pub fn counter(&self) -> u64 {
+        fs::read_to_string(self.root.join("chats").join("counter"))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn save_counter(&self, number: u64) -> io::Result<()> {
+        fs::write(self.root.join("chats").join("counter"), number.to_string())
+    }
+
+    /// Keep an attached work item as a file the assistant can read. Returns its path.
+    pub fn save_item(&self, number: u64, item: u64, text: &str) -> io::Result<PathBuf> {
+        let dir = self.chat_dir(number).join("items");
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("session.json"), meta.to_json().to_string())
+        let path = dir.join(format!("{item}.md"));
+        fs::write(&path, text)?;
+        Ok(path)
     }
 
-    pub fn append(&self, meta: &SessionMeta, line: &str) -> io::Result<()> {
-        let path = self.session_dir(meta).join("transcript.jsonl");
+    pub fn item_path(&self, number: u64, item: u64) -> PathBuf {
+        self.chat_dir(number).join("items").join(format!("{item}.md"))
+    }
+
+    pub fn append(&self, number: u64, line: &str) -> io::Result<()> {
+        let path = self.chat_dir(number).join("transcript.jsonl");
         let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(file, "{line}")
     }
 
-    pub fn transcript(&self, meta: &SessionMeta) -> Vec<Value> {
-        fs::read_to_string(self.session_dir(meta).join("transcript.jsonl"))
+    pub fn transcript(&self, number: u64) -> Vec<Value> {
+        fs::read_to_string(self.chat_dir(number).join("transcript.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -115,51 +129,39 @@ impl Store {
     }
 
     /// How many events the transcript holds: the `seq` of the next one.
-    pub fn transcript_len(&self, meta: &SessionMeta) -> u64 {
-        fs::read_to_string(self.session_dir(meta).join("transcript.jsonl"))
+    pub fn transcript_len(&self, number: u64) -> u64 {
+        fs::read_to_string(self.chat_dir(number).join("transcript.jsonl"))
             .map(|text| text.lines().count() as u64)
             .unwrap_or(0)
     }
 
-    /// Sessions saved before tasks existed: flat files in `<root>/sessions`
-    /// (first prototype) or folders in `projects/<project>/sessions` (second).
-    pub fn orphans(&self) -> Vec<Orphan> {
+    /// Discussions saved when a task had several of them, oldest first.
+    pub fn old_discussions(&self) -> Vec<OldDiscussion> {
         let mut found = Vec::new();
-        let flat = self.root.join("sessions");
-        for path in fs::read_dir(&flat).into_iter().flatten().flatten().map(|e| e.path()) {
-            let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".meta.json")) else {
-                continue;
-            };
-            if let Some(meta) = read_json(&path).and_then(|json| SessionMeta::from_json(&json)) {
-                found.push(Orphan { meta, transcript_file: flat.join(format!("{id}.jsonl")), meta_file: path });
-            }
-        }
         for project in subfolders(&self.root.join("projects")) {
-            for dir in subfolders(&project.join("sessions")) {
-                if let Some(meta) = read_json(&dir.join("session.json")).and_then(|json| SessionMeta::from_json(&json))
-                {
-                    found.push(Orphan {
-                        meta,
-                        meta_file: dir.join("session.json"),
-                        transcript_file: dir.join("transcript.jsonl"),
-                    });
+            for task_dir in subfolders(&project.join("tasks")) {
+                let Some(task) = read_json(&task_dir.join("task.json")) else { continue };
+                for dir in subfolders(&task_dir.join("discussions")) {
+                    if let Some(session) = read_json(&dir.join("session.json")) {
+                        found.push(OldDiscussion { task: task.clone(), session, dir });
+                    }
                 }
             }
         }
+        found.sort_by_key(|d| d.session["created"].as_u64().unwrap_or(0));
         found
     }
 
-    /// Move an orphan under its task. `orphan.meta` must name a project and a task.
-    /// The old folders are tidied up too, which only succeeds once they are empty.
-    pub fn adopt(&self, orphan: &Orphan) -> io::Result<()> {
-        self.save_session(&orphan.meta)?;
-        if orphan.transcript_file.exists() {
-            fs::rename(&orphan.transcript_file, self.session_dir(&orphan.meta).join("transcript.jsonl"))?;
+    /// Move an old discussion's transcript into the chat made from it. The
+    /// task's own folder stays where it was, with whatever else is in it.
+    pub fn adopt(&self, old: &OldDiscussion, chat: &Chat) -> io::Result<()> {
+        self.save_chat(chat)?;
+        let transcript = old.dir.join("transcript.jsonl");
+        if transcript.exists() {
+            fs::rename(transcript, self.chat_dir(chat.number).join("transcript.jsonl"))?;
         }
-        fs::remove_file(&orphan.meta_file)?;
-        for dir in orphan.meta_file.ancestors().skip(1).take(2) {
-            let _ = fs::remove_dir(dir);
-        }
+        fs::remove_file(old.dir.join("session.json"))?;
+        let _ = fs::remove_dir(&old.dir);
         Ok(())
     }
 }

@@ -1,20 +1,23 @@
 //! The HTTP face of the hub. Every route is one line in `route`.
 //!
-//!   GET  /api/state                          projects, tasks, discussions, assistants, stages
-//!   POST /api/tasks                          {folder, title, description}
-//!   POST /api/tasks/{project}/{task}         {title?, description?}
-//!   GET  /api/tasks/{project}/{task}/prompt/{stage}   the stage prompt filled in with the task
-//!   GET  /api/tracker                        the Azure DevOps connection and its query
-//!   POST /api/tracker                        {organization, project, query?}
-//!   GET  /api/tracker/items                  work items from Azure DevOps (runs `az`)
-//!   POST /api/tracker/import                 {id, folder}: make a task out of a work item
-//!   POST /api/sessions                       {provider, project, task, stage, settings}
-//!   GET  /api/sessions/{id}                  transcript, pending requests, status
-//!   POST /api/sessions/{id}/send             {text}
-//!   POST /api/sessions/{id}/respond          {request_id, option_id, answers?, message?}
-//!   POST /api/sessions/{id}/interrupt
-//!   POST /api/sessions/{id}/settings         {option id: value}, e.g. {"model": "opus"}
-//!   GET  /api/events                         server-sent events, every hub event
+//!   GET  /api/state                     projects, chats, assistants, stages, the tracker
+//!   POST /api/projects                  {folder}: remember a folder as a project
+//!   POST /api/chats                     {provider, folder, settings, text, stage?, items?}: start a chat
+//!   GET  /api/chats/{id}                transcript, pending requests, status
+//!   POST /api/chats/{id}/send           {text, stage?}
+//!   POST /api/chats/{id}/respond        {request_id, option_id, answers?, message?}
+//!   POST /api/chats/{id}/interrupt
+//!   POST /api/chats/{id}/settings       {option id: value}, e.g. {"model": "opus"}
+//!   POST /api/chats/{id}/rename         {title}
+//!   POST /api/chats/{id}/settle         {settled}
+//!   POST /api/chats/{id}/remove         deletes the chat and its folder
+//!   POST /api/chats/{id}/attach         {item}: attach a work item (runs `az`)
+//!   POST /api/chats/{id}/detach         {item}
+//!   POST /api/chats/{id}/reveal         show the chat's folder in the file manager
+//!   GET  /api/tracker                   the Azure DevOps connection
+//!   POST /api/tracker                   {organization, project}
+//!   POST /api/tracker/search            {text}: work items by title or number (runs `az`)
+//!   GET  /api/events                    server-sent events, every hub event
 
 use crate::http;
 use crate::{assets, Config};
@@ -24,7 +27,7 @@ use std::net::TcpStream;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
-use workbench_core::{Answer, Hub};
+use workbench_core::{Answer, ChatSummary, Hub, NewChat};
 
 type Reply = Result<Value, String>;
 
@@ -71,69 +74,84 @@ pub fn handle(hub: &Arc<Hub>, config: &Config, mut stream: TcpStream) -> io::Res
 }
 
 fn route(hub: &Arc<Hub>, config: &Config, method: &str, segments: &[&str], body: &Value) -> Option<Reply> {
-    let ok = |result: Result<(), String>| result.map(|_| json!({ "ok": true }));
     let text = |key: &str| body[key].as_str().unwrap_or("");
     Some(match (method, segments) {
         ("GET", ["state"]) => Ok(state(hub, config)),
-        ("POST", ["tasks"]) => {
-            let folder = Some(text("folder").trim()).filter(|f| !f.is_empty()).unwrap_or(&config.default_cwd);
-            hub.create_task(folder, text("title"), text("description")).map(|task| task.to_json())
-        }
-        ("POST", ["tasks", project, task]) => hub.update_task(project, task, body).map(|task| task.to_json()),
-        ("GET", ["tasks", project, task, "prompt", stage]) => {
-            hub.stage_prompt(project, task, stage).map(|text| json!({ "text": text }))
-        }
+        ("POST", ["projects"]) => hub.add_project(text("folder").trim()).map(|project| project.to_json()),
+        ("POST", ["chats"]) => hub.start(new_chat(body)).map(|chat| chat.to_json()),
+        ("GET", ["chats", id]) => open_chat(hub, id),
+        ("POST", ["chats", id, action]) => return chat_action(hub, id, action, body),
         ("GET", ["tracker"]) => Ok(hub.tracker()),
         ("POST", ["tracker"]) => hub.set_tracker(body),
-        ("GET", ["tracker", "items"]) => {
-            hub.tracker_items().map(|items| json!({ "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() }))
-        }
-        ("POST", ["tracker", "import"]) => {
-            let folder = Some(text("folder").trim()).filter(|f| !f.is_empty()).unwrap_or(&config.default_cwd);
-            match body["id"].as_u64() {
-                Some(id) => hub.import_item(folder, id).map(|task| task.to_json()),
-                None => Err("`id` must be the number of a work item".into()),
-            }
-        }
-        ("POST", ["sessions"]) => hub
-            .create(text("provider"), text("project"), text("task"), text("stage"), &body["settings"])
-            .map(|meta| meta.to_json()),
-        ("GET", ["sessions", id]) => open_session(hub, id),
-        ("POST", ["sessions", id, "send"]) => ok(hub.send(id, text("text"))),
-        ("POST", ["sessions", id, "respond"]) => ok(respond(hub, id, body)),
-        ("POST", ["sessions", id, "interrupt"]) => ok(hub.interrupt(id)),
-        ("POST", ["sessions", id, "settings"]) => hub.configure(id, body).map(|meta| meta.to_json()),
+        ("POST", ["tracker", "search"]) => hub
+            .search_items(text("text"))
+            .map(|items| json!({ "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() })),
         _ => return None,
     })
 }
 
+fn chat_action(hub: &Arc<Hub>, id: &str, action: &str, body: &Value) -> Option<Reply> {
+    let ok = |result: Result<(), String>| result.map(|_| json!({ "ok": true }));
+    let text = |key: &str| body[key].as_str().unwrap_or("");
+    let item = || body["item"].as_u64().ok_or_else(|| "`item` must be the number of a work item".to_string());
+    Some(match action {
+        "send" => ok(hub.send(id, text("text"), text("stage"))),
+        "respond" => ok(respond(hub, id, body)),
+        "interrupt" => ok(hub.interrupt(id)),
+        "settings" => hub.configure(id, body).map(|chat| chat.to_json()),
+        "rename" => hub.rename(id, text("title")).map(|chat| chat.to_json()),
+        "settle" => hub.settle(id, body["settled"].as_bool().unwrap_or(true)).map(|chat| chat.to_json()),
+        "remove" => ok(hub.remove(id)),
+        "attach" => item().and_then(|item| hub.attach(id, item)).map(|chat| chat.to_json()),
+        "detach" => item().and_then(|item| hub.detach(id, item)).map(|chat| chat.to_json()),
+        "reveal" => ok(reveal(hub, id)),
+        _ => return None,
+    })
+}
+
+fn new_chat(body: &Value) -> NewChat {
+    let text = |key: &str| body[key].as_str().unwrap_or("").to_string();
+    NewChat {
+        provider: text("provider"),
+        folder: text("folder").trim().to_string(),
+        settings: body["settings"].clone(),
+        text: text("text"),
+        stage: text("stage"),
+        items: body["items"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(),
+    }
+}
+
+fn reveal(hub: &Hub, id: &str) -> Result<(), String> {
+    hub.chat(id).ok_or("no such chat")?;
+    crate::open_outside(&hub.chat_folder(id).to_string_lossy());
+    Ok(())
+}
+
+fn summary(s: &ChatSummary) -> Value {
+    let mut json = s.chat.to_json();
+    json["running"] = json!(s.running);
+    json["pending"] = json!(s.pending);
+    json
+}
+
 /// Everything the UI needs to draw itself when it starts.
 fn state(hub: &Hub, config: &Config) -> Value {
-    let sessions: Vec<Value> = hub
-        .sessions()
-        .into_iter()
-        .map(|s| {
-            let mut json = s.meta.to_json();
-            json["running"] = json!(s.running);
-            json["waiting"] = json!(s.waiting);
-            json
-        })
-        .collect();
     json!({
         "projects": hub.projects().iter().map(|p| p.to_json()).collect::<Vec<_>>(),
-        "tasks": hub.tasks().iter().map(|t| t.to_json()).collect::<Vec<_>>(),
-        "sessions": sessions,
+        "chats": hub.chats().iter().map(summary).collect::<Vec<_>>(),
         "providers": hub.providers().iter().map(|p| p.to_json()).collect::<Vec<_>>(),
         "stages": hub.stages().iter().map(|s| s.to_json()).collect::<Vec<_>>(),
         "tracker": hub.tracker(),
+        "next_number": hub.next_number(),
+        "chats_folder": hub.chat_folder("").parent().map(|p| p.to_string_lossy().into_owned()),
         "default_cwd": config.default_cwd,
     })
 }
 
-fn open_session(hub: &Hub, id: &str) -> Reply {
-    let history = hub.history(id).ok_or("no such session")?;
+fn open_chat(hub: &Hub, id: &str) -> Reply {
+    let history = hub.history(id).ok_or("no such chat")?;
     Ok(json!({
-        "meta": history.meta.to_json(),
+        "chat": history.chat.to_json(),
         "events": history.events,
         "pending": history.pending,
         "running": history.running,

@@ -29,14 +29,24 @@ const JS: &str = "text/javascript; charset=utf-8";
 const ASSETS: &[Asset] = &[
     asset!("/", "index.html", "text/html; charset=utf-8"),
     asset!("/ui/styles.css", "styles.css", "text/css; charset=utf-8"),
+    asset!("/ui/icon.svg", "icon.svg", "image/svg+xml"),
     asset!("/ui/app.js", "app.js", JS),
     asset!("/ui/api.js", "api.js", JS),
+    asset!("/ui/chatview.js", "chatview.js", JS),
     asset!("/ui/dom.js", "dom.js", JS),
-    asset!("/ui/markdown.js", "markdown.js", JS),
-    asset!("/ui/transcript.js", "transcript.js", JS),
-    asset!("/ui/requests.js", "requests.js", JS),
-    asset!("/ui/tracker.js", "tracker.js", JS),
     asset!("/ui/i18n.js", "i18n.js", JS),
+    asset!("/ui/icons.js", "icons.js", JS),
+    asset!("/ui/itemview.js", "itemview.js", JS),
+    asset!("/ui/markdown.js", "markdown.js", JS),
+    asset!("/ui/newchat.js", "newchat.js", JS),
+    asset!("/ui/overlay.js", "overlay.js", JS),
+    asset!("/ui/palette.js", "palette.js", JS),
+    asset!("/ui/pickers.js", "pickers.js", JS),
+    asset!("/ui/requests.js", "requests.js", JS),
+    asset!("/ui/settings.js", "settings.js", JS),
+    asset!("/ui/sidebar.js", "sidebar.js", JS),
+    asset!("/ui/state.js", "state.js", JS),
+    asset!("/ui/transcript.js", "transcript.js", JS),
 ];
 
 /// The content type and body for a URL path, if it is one of the UI files.

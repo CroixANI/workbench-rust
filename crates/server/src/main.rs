@@ -67,7 +67,7 @@ fn main() {
     let server = thread::spawn(move || serve(listener, hub, config));
     match how_to_show() {
         Show::Window => show_window(&url, &home),
-        Show::Browser => open_browser(&url),
+        Show::Browser => open_outside(&url),
         Show::Nothing => {}
     }
     let _ = server.join();
@@ -124,16 +124,17 @@ fn how_to_show() -> Show {
 fn show_window(url: &str, home: &Path) {
     if let Err(e) = window::run(url, home) {
         eprintln!("workbench: cannot open a window ({e}); using the browser instead");
-        open_browser(url);
+        open_outside(url);
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn show_window(url: &str, _home: &Path) {
-    open_browser(url);
+    open_outside(url);
 }
 
-pub fn open_browser(url: &str) {
+/// Hand an address or a folder to the system: a browser for the first, the file manager for the second.
+pub fn open_outside(url: &str) {
     let mut command = if cfg!(target_os = "macos") {
         Command::new("open")
     } else if cfg!(windows) {

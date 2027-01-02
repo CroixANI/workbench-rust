@@ -1,5 +1,7 @@
 // The only module that talks to the server.
 
+import { notice } from "./dom.js";
+
 const token = new URLSearchParams(location.search).get("token") || "";
 
 export const hasToken = () => token !== "";
@@ -13,6 +15,8 @@ export async function api(path, body) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || "Request failed (" + response.status + ")");
+  // An action that worked makes the last reported problem old news.
+  if (body !== undefined) notice("");
   return data;
 }
 
