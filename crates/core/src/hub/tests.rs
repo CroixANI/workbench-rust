@@ -108,6 +108,7 @@ fn settling_hides_and_removing_deletes_the_folder_but_not_the_number() {
     drop(hub);
     let reopened = Hub::open(home.clone(), echo()).unwrap();
     assert_eq!(reopened.start(new_chat(&home, "second", "")).unwrap().id(), "WB-2");
+    answers(&reopened, "WB-2", 1);
     fs::remove_dir_all(home).unwrap();
 }
 
